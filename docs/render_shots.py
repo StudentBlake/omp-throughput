@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
 """Render faithful omp-throughput panel PNGs for the README.
 
-Uses omp's real theme colors (sampled from a live omp session):
+Mirrors extensions/throughput.ts: the same colour bands, number formats, gauge
+arithmetic, column layout, header trim ladder and row clipping, so a shot is what
+the panel draws in a terminal of the same width. The panel targets `columns - 1`
+because the widget is indented by one column, so the indent is added while drawing
+and counted in the width check, never while fitting.
+
+Uses omp's real theme colours (sampled from a live omp session):
   accent #00B4FF, dim #6B7280, success #00FF88, bg #0F1216, text #E8ECF4.
-DejaVu Sans Mono carries the block / braille glyphs the panel uses.
+Braille, block and eighth-block glyphs are drawn as primitives, so the font only
+needs the text glyphs; DejaVu Sans Mono is preferred.
+
+    uv run --with pillow docs/render_shots.py
 """
 from PIL import Image, ImageDraw, ImageFont
 import os
+import sys
 
 # --- palette (sampled from omp titanium-dark truecolor escapes) ---
 BG    = (15, 18, 22)
@@ -16,98 +26,283 @@ OK    = (0, 255, 136)
 WARN  = (229, 192, 123)
 ERR   = (255, 83, 112)
 TEXT  = (232, 236, 244)
-SEC   = (156, 163, 176)
 
-FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
-OUT = os.path.expanduser("~/git/omp-throughput/docs/img")
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.environ.get("OMP_TP_SHOTS_OUT") or os.path.join(HERE, "img")
 PX = 2          # supersample factor for crisp output
 PAD = 14        # px padding around the panel
-FH = 17         # font height (at size below)
+FH = 17         # cell height (line advance) at FS below
 FS = 15         # font size
+TERMINAL_COLS = 160   # wide enough that no group is trimmed and no label is truncated
 
+FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+    "C:/Windows/Fonts/DejaVuSansMono.ttf",
+    "C:/Windows/Fonts/CascadiaCode.ttf",
+    "C:/Windows/Fonts/CascadiaMono.ttf",
+    "C:/Windows/Fonts/consola.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+]
+# Only text glyphs: braille, blocks and eighths are drawn as rectangles.
+NEED_GLYPHS = "Throughpu tcivlasdiomk·μ✓◇…0123456789"
+
+
+def resolve_font():
+    """First candidate that exists and, when fontTools is available, covers the text glyphs."""
+    try:
+        from fontTools.ttLib import TTFont  # optional coverage check
+    except ImportError:
+        TTFont = None
+    for path in FONT_CANDIDATES:
+        if not os.path.exists(path):
+            continue
+        if TTFont is None:
+            return path, "unchecked"
+        try:
+            cmap = TTFont(path, fontNumber=0).getBestCmap()
+        except Exception:
+            continue
+        if not {c for c in NEED_GLYPHS if ord(c) not in cmap}:
+            return path, "complete"
+    sys.exit("no usable monospace font with the panel's glyphs; add one to FONT_CANDIDATES")
+
+
+FONT_PATH, COVERAGE = resolve_font()
 font = ImageFont.truetype(FONT_PATH, FS * PX)
 cw = font.getlength("M")     # monospace cell width
 ch = FH * PX                 # cell height (line advance)
 
+# --- constants mirrored from extensions/throughput.ts ---
+FAST_TPS, MEDIUM_TPS = 50, 20
+FAST_TTFT_MS, MEDIUM_TTFT_MS = 1_000, 3_000
+FAST_PREFILL_TPS, MEDIUM_PREFILL_TPS = 2_000, 500
+TIMING_BUDGET, TIMING_MIN_COLS = 28, 108
+GAUGE_W, BADGEW, GAUGE_FLOOR = 9, 8, 40
+COLS = max(20, TERMINAL_COLS - 1)   # the widget is drawn one column in
+
+
 def speed_col(v):
-    return OK if v >= 50 else WARN if v >= 20 else ERR
+    return OK if v >= FAST_TPS else WARN if v >= MEDIUM_TPS else ERR
+
+
+def latency_col(ms):
+    return OK if ms <= FAST_TTFT_MS else WARN if ms <= MEDIUM_TTFT_MS else ERR
+
+
+def prefill_col(tps):
+    return OK if tps >= FAST_PREFILL_TPS else WARN if tps >= MEDIUM_PREFILL_TPS else ERR
+
+
+def fmt_rate(tps):
+    return f"{tps:.1f}" if tps < 10 else str(round(tps))
+
+
+def fmt_tokens(tokens):
+    if tokens >= 1_000_000:
+        return f"{tokens / 1_000_000:.1f}m"
+    if tokens >= 1_000:
+        return f"{tokens / 1_000:.1f}k"
+    return str(round(tokens))
+
+
+def fmt_duration(ms):
+    if ms < 1_000:
+        return f"{round(ms)}ms"
+    if ms < 60_000:
+        return f"{ms / 1_000:.1f}s"
+    return f"{ms // 60_000}m{round(ms % 60_000 / 1_000):02d}s"
+
+
+def fmt_compact(rate):
+    if rate >= 1_000_000:
+        return f"{rate / 1_000_000:.1f}m"
+    if rate >= 10_000:
+        return f"{round(rate / 1_000)}k"
+    if rate >= 1_000:
+        return f"{rate / 1_000:.1f}k"
+    return str(round(rate))
+
+
+def truncate(value, width):
+    return value if len(value) <= width else value[: width - 1] + "…"
+
+
+def pad(value, width):
+    return truncate(value, width).ljust(width)
+
+
+def layout(cols):
+    """Label width, model width, and whether the timing group is shown: mirrors renderPanel()."""
+    terminal = max(60, cols)
+    show_timing = terminal >= TIMING_MIN_COLS
+    reserve = TIMING_BUDGET if show_timing else 0
+    label = min(24, max(12, int((terminal - 58 - reserve) * 0.45)))
+    model = min(24, max(14, terminal - label - 65 - reserve))
+    return label, model, show_timing
+
+
+NAMEW, MODEW, SHOW_TIMING = layout(COLS)
+
+
+def row(segs):
+    """A line is a list of (text, color) segments."""
+    return segs
+
+
+def text_of(segs):
+    return "".join(t for t, _ in segs)
+
+
+def fit(groups):
+    """Drop the least useful group until the joined header fits: mirrors fitHeader()."""
+    kept = list(groups)
+    # Groups join with single spaces, so the separators count toward the width.
+    while kept and sum(len(text_of(s)) for s, _ in kept) + len(kept) - 1 > COLS:
+        ranks = [(r, i) for i, (_, r) in enumerate(kept) if r > 0]
+        if not ranks:
+            break
+        del kept[max(ranks)[1]]
+    return [s for s, _ in kept]
+
+
+def dot():
+    return [("· ", DIM)]
+
 
 def gauge(value, scale):
-    """▕██████·▏ style gauge, width 9 inner cells."""
-    filled = round(max(0, min(1, value / scale)) * 9) if scale > 0 else 0
-    segs = [("▕", DIM)]
-    segs.append(("█" * filled, speed_col(value)))
-    segs.append(("·" * (9 - filled), DIM))
-    segs.append(("▏", DIM))
-    return segs
+    """▕███▋·····▏ : nine inner cells, eighths for the partial cell."""
+    fraction = max(0.0, min(1.0, value / scale)) if scale > 0 else 0.0
+    eighths = round(fraction * GAUGE_W * 8)
+    full, rest = divmod(eighths, 8)
+    fill = "█" * full
+    used = full
+    if full < GAUGE_W and rest > 0:
+        fill += "▏▎▍▌▋▊▉"[rest - 1]
+        used += 1
+    return [("▕", DIM), (fill, speed_col(value)), (("·" * (GAUGE_W - used)) + "▏", DIM)]
+
 
 def spark(values):
     """Render a 12-wide sparkline; green blocks scaled to the series min/max."""
     bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
     lo, hi = min(values), max(values)
     out = []
-    leading = 12 - len(values)
-    if leading > 0:
-        out.append(("·" * leading, DIM))
+    if 12 - len(values) > 0:
+        out.append(("·" * (12 - len(values)), DIM))
     for v in values:
         lvl = 4 if hi - lo < 1e-6 else min(7, max(0, round((v - lo) / (hi - lo) * 7)))
         out.append((bars[lvl], speed_col(v)))
     return out
 
-def row(segs):
-    """A line is a list of (text, color) segments."""
+
+def timing_segs(ttft_ms, prefill_tps):
+    """` · ttft 1.4s · prefill 3.1k`, from the row's most recent completed response."""
+    segs = []
+    if ttft_ms:
+        segs += [(" · ", DIM), ("ttft ", DIM), (fmt_duration(ttft_ms), latency_col(ttft_ms))]
+    if prefill_tps:
+        segs += [(" · ", DIM), ("prefill ", DIM),
+                 (fmt_compact(prefill_tps), prefill_col(prefill_tps))]
     return segs
 
-# ---- column geometry (matches the live panel) ----
-NAMEW, BADGEW, MODEW = 20, 8, 20
 
-def pad(s, w):
-    return s[:w].ljust(w)
+def header(groups):
+    """Join surviving groups the way renderPanel does: single spaces between them."""
+    joined = []
+    for i, segs in enumerate(groups):
+        if i:
+            joined.append((" ", DIM))
+        joined += segs
+    return row(joined)
 
-def badge(name, color):
-    return [(pad(name, BADGEW), color)]
-
-def blank_badge():
-    return [(" " * BADGEW, DIM)]
 
 def header_idle():
-    return row([(" Throughput", ACCENT), (" · ", DIM), ("0 active", TEXT), (" · ", DIM),
-                ("0 streaming", TEXT), (" · ", DIM), ("0.0 ", ERR), ("tps total", DIM),
-                (" · ", DIM), ("0 ", DIM), ("tok", DIM)])
+    return header([
+        [("Throughput", ACCENT)],
+        dot() + [("0 active", TEXT)],
+        dot() + [("0 streaming", TEXT)],
+        dot() + [("0.0 ", ERR), ("tps total", DIM)],
+        dot() + [("0 ", DIM), ("tok", DIM)],
+    ])
 
-def header_live(active, streaming, total_tps, total_tok, hist=None):
-    segs = [(" Throughput", ACCENT), (" ", DIM)]
+
+def header_live(active, streaming, total_tps, total_tok, hist=None, p95=None,
+                ttft_ms=None, prefill_tps=None):
+    """Ranked groups: the highest rank leaves the header first, 0 never leaves."""
+    built = []
+
+    def add(segs, rank):
+        built.append([segs, rank])
+
+    add([("Throughput", ACCENT)], 0)
     if hist:
-        segs += spark(hist)
-        segs += [(" ", DIM), (f"{hist[-1]} ", speed_col(hist[-1])), ("tps", DIM), (" · ", DIM),
-                 ("μ ", DIM), (f"{round(sum(hist)/len(hist))} ", speed_col(sum(hist)/len(hist))),
-                 ("· ", DIM), ("p95 ", DIM), (f"{round(max(hist)*1.05)}", speed_col(max(hist))),
-                 (" · ", DIM)]
-    else:
-        segs += [("· ", DIM)]
-    segs += [(f"{active} active", TEXT), (" · ", DIM), (f"{streaming} streaming", TEXT), (" · ", DIM),
-             (f"{total_tps} ", speed_col(total_tps)), ("tps total", DIM), (" · ", DIM),
-             (f"{total_tok} ", DIM), ("tok", DIM)]
+        mean = sum(hist) / len(hist)
+        add(spark(hist), 55)
+        add([(f"{fmt_rate(hist[-1])} ", speed_col(hist[-1])), ("tps", DIM)], 40)
+        add(dot() + [("μ ", DIM), (f"{fmt_rate(mean)}", speed_col(mean))], 45)
+        if p95 is not None:
+            add(dot() + [("p95 ", DIM), (f"{fmt_rate(p95)}", speed_col(p95))], 90)
+        if ttft_ms and SHOW_TIMING:
+            add(dot() + [("ttft μ ", DIM),
+                         (fmt_duration(ttft_ms), latency_col(ttft_ms))], 10)
+        if prefill_tps and SHOW_TIMING:
+            add(dot() + [("prefill μ ", DIM),
+                         (fmt_compact(prefill_tps), prefill_col(prefill_tps))], 20)
+    add(dot() + [(f"{active} active", TEXT)], 60)
+    add(dot() + [(f"{streaming} streaming", TEXT)], 70)
+    add(dot() + [(f"{fmt_rate(total_tps)} ", speed_col(total_tps)), ("tps total", DIM)], 80)
+    add(dot() + [(f"{total_tok} ", DIM), ("tok", DIM)], 50)
+    return header(fit(built))
+
+
+def wrow(icon, icon_col, name, name_col, badg, badg_col, model, gauge_segs, tail, tok,
+         timing=None):
+    """One session row: icon, name, badge, model, gauge or phase label, rate/clock, timing."""
+    segs = [(icon, icon_col), (" ", DIM), (pad(name, NAMEW), name_col), ("  ", DIM)]
+    segs += [(pad(badg, BADGEW), badg_col)] if badg else [(" " * BADGEW, DIM)]
+    segs += [("  ", DIM), (pad(model, MODEW), DIM), ("  ", DIM)]
+    segs += list(gauge_segs or []) + ([(" ", DIM)] if gauge_segs else [])
+    segs += tail
+    segs += timing_segs(*(timing or (None, None)))
+    segs += [(" · ", DIM), (f"{fmt_tokens(tok)} ", DIM), ("tok", DIM)]
     return row(segs)
 
-def wrow(icon, icon_col, name, name_col, badg, badg_col, model, gauge_segs, rate, tok, phase_label=None):
-    segs = [(" ", DIM), (icon, icon_col), (" ", DIM), (pad(name, NAMEW), name_col), ("  ", DIM)]
-    segs += badge(badg, badg_col) if badg else blank_badge()
-    segs += [("  ", DIM), (pad(model, MODEW), DIM), ("  ", DIM)]
-    if gauge_segs:
-        segs += gauge_segs
-    if phase_label == "done":
-        segs += [("done", DIM), (" · ", DIM), (f"{rate} tps", DIM), (" · ", DIM), (f"{tok} tok", DIM)]
-    elif phase_label == "waiting":
-        segs += [("waiting", DIM), (" · ", DIM), (f"last {rate} tps", DIM), (" · ", DIM), (f"{tok} tok", DIM)]
-    else:
-        segs += [(" ", DIM), (f"{rate} tps", speed_col(rate)), (" · ", DIM), (f"{tok} tok", DIM)]
-    return row(segs)
+
+def streaming(icon, name, badge_name, model, tps, tok, scale, badge_col=DIM, timing=None,
+              name_col=ACCENT):
+    return wrow(icon, ACCENT, name, name_col, badge_name, badge_col, model, gauge(tps, scale),
+                [(f"{fmt_rate(tps)} tps", speed_col(tps))], tok, timing)
+
+
+def stalled(name, badge_name, model, gap_ms, steady_tps, tok, badge_col=DIM, name_col=ACCENT):
+    """A stalled row spends its width on the clock, so it carries no timing text."""
+    tail = [("stall ", DIM), (fmt_duration(gap_ms), latency_col(gap_ms))]
+    if steady_tps > 0:
+        tail += [(" · ", DIM), (f"{fmt_rate(steady_tps)} tps", speed_col(steady_tps))]
+    return wrow("⠹", WARN, name, name_col, badge_name, badge_col, model, gauge(0, 1),
+                tail, tok, None)
+
+
+def waiting(name, badge_name, model, wait_ms, tok, badge_col=DIM, timing=None, name_col=ACCENT):
+    tail = [("wait ", DIM), (fmt_duration(wait_ms), latency_col(wait_ms))]
+    return wrow("⠹", ACCENT, name, name_col, badge_name, badge_col, model, gauge(0, 1),
+                tail, tok, timing)
+
+
+def resting(icon, icon_col, label, name, badge_name, model, rate, tok, badge_col=DIM, timing=None):
+    tail = [(label, DIM), (" · ", DIM)]
+    if label != "done":
+        tail += [("last ", DIM)]
+    tail += [(f"{fmt_rate(rate)} tps", DIM)]
+    return wrow(icon, icon_col, name, DIM, badge_name, badge_col, model, None, tail, tok, timing)
+
 
 MODEL = "zai/glm-5.2:max"
 
 _ASC, _DESC = font.getmetrics()
 _EM_H = _ASC + _DESC
+
 
 def _draw_braille(d, x, y, code, col):
     """Draw a braille pattern (U+2800..U+28FF) as a 2x4 dot grid."""
@@ -122,56 +317,98 @@ def _draw_braille(d, x, y, code, col):
             cx, cy = cols[ci], rows[ri]
             d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col)
 
+
 def _draw_cell(d, x, y, ch_, col):
-    """Render one cell: braille as dots, block bars as rects, everything else via font."""
+    """Render one cell: braille as dots, blocks and eighths as rects, the rest via font."""
     o = ord(ch_)
     if 0x2800 <= o <= 0x28FF:
         _draw_braille(d, x, y, o, col)
     elif 0x2581 <= o <= 0x2588:          # lower blocks ▁..█
-        eighths = o - 0x2580            # 1..8
+        eighths = o - 0x2580             # 1..8
         h = _EM_H * eighths / 8
         d.rectangle([x, y + _EM_H - h, x + cw, y + _EM_H], fill=col)
+    elif 0x2589 <= o <= 0x258F:          # left blocks ▉..▏
+        eighths = 0x2590 - o             # 7..1
+        d.rectangle([x, y, x + cw * eighths / 8, y + _EM_H], fill=col)
+    elif o == 0x2595:                    # right one eighth block ▕
+        d.rectangle([x + cw * 7 / 8, y, x + cw, y + _EM_H], fill=col)
     else:
         d.text((x, y), ch_, font=font, fill=col)
 
+
 def render(name, lines):
-    width = int(max(sum(len(t) for t, _ in ln) for ln in lines) * cw) + PAD * 2 * PX
-    height = len(lines) * ch + PAD * 2 * PX
-    img = Image.new("RGB", (width, height), BG)
-    d = ImageDraw.Draw(img)
-    y = PAD * PX
+    """Draw one panel, clipping rows to the width the live panel would use."""
+    drawn = []
     for ln in lines:
+        chars = [(c, col) for text, col in ln for c in text]
+        if len(chars) > COLS:            # clipLine: the tail is clipped, never wrapped
+            chars = chars[: COLS - 1] + [("…", DIM)]
+        drawn.append([(" ", DIM)] + chars)   # the widget's one-column indent
+    width = max(len(ln) for ln in drawn)
+    px_w = int(width * cw) + PAD * 2 * PX
+    height = len(drawn) * ch + PAD * 2 * PX
+    img = Image.new("RGB", (px_w, height), BG)
+    d = ImageDraw.Draw(img)
+    for i, ln in enumerate(drawn):
+        y = PAD * PX + i * ch
         x = PAD * PX
-        for text, col in ln:
-            for ch_ in text:
-                _draw_cell(d, x, y, ch_, col)
-                x += cw
-        y += ch
+        for ch_, col in ln:
+            _draw_cell(d, x, y, ch_, col)
+            x += cw
     # downscale for anti-aliasing
-    img = img.resize((width // PX, height // PX), Image.LANCZOS)
+    img = img.resize((px_w // PX, height // PX), Image.LANCZOS)
     path = os.path.join(OUT, name)
     img.save(path)
-    print("wrote", path, img.size)
+    print(f"wrote {path} {img.size} cols={COLS}")
+    for ln in drawn:
+        line = "".join(c for c, _ in ln)
+        print(f"  {len(ln):>3} {line}" + ("" if len(ln) <= TERMINAL_COLS else " OVERFLOW"))
 
-# 1) idle
-render("throughput-idle.png", [header_idle()])
 
-# 2) main streaming
+HIST_MAIN = [88, 72, 95, 60, 80, 70, 92, 65, 85, 75, 90, 77]
+TTFT, PREFILL = 1_840, 3_120
+
+os.makedirs(OUT, exist_ok=True)
+print(f"font: {FONT_PATH} ({COVERAGE}), cols={COLS} label={NAMEW} model={MODEW} "
+      f"timing={'on' if SHOW_TIMING else 'off'}\n")
+
+# 1) idle: a fresh session, header plus the idle main row
+render("throughput-idle.png", [
+    header_idle(),
+    resting("·", DIM, "idle", "main", None, MODEL, 0, 0),
+])
+
+# 2) main streaming: first response in flight, so no history and no timing yet
 render("throughput-main.png", [
     header_live(active=1, streaming=1, total_tps=76, total_tok=502),
-    wrow("⠋", ACCENT, "main", ACCENT, None, DIM, MODEL, gauge(76, 80), 76, "502"),
+    streaming("⠋", "main", None, MODEL, 76, 502, 76),
 ])
 
-# 3) subagents running (header has history; mixed worker states)
+# 3) subagents running: header carries history, means and timing; mixed worker states.
+# The gauge scale is the fastest streaming row, floored at GAUGE_FLOOR.
 render("throughput-subagents.png", [
-    header_live(active=3, streaming=2, total_tps=90, total_tok="1.7k", hist=[88, 72, 95, 60, 80, 70, 92, 65, 85, 75, 90, 77]),
-    wrow("⠴", ACCENT, "IndexPools", ACCENT, "task", DIM, MODEL, gauge(42, 90), 42, "780"),
-    wrow("⠸", ACCENT, "AuditEvents", TEXT, "scout", ACCENT, MODEL, gauge(31, 90), 31, "410"),
-    wrow("✓", OK, "RenderPreview", DIM, "design", WARN, MODEL, None, 51, "492", phase_label="done"),
+    header_live(active=4, streaming=3, total_tps=149, total_tok="2.9k", hist=HIST_MAIN, p95=97,
+                ttft_ms=TTFT, prefill_tps=PREFILL),
+    streaming("⠴", "main", None, MODEL, 76, 1_200, 76, timing=(TTFT, PREFILL)),
+    streaming("⠸", "IndexPools", "task", MODEL, 42, 780, 76, DIM, (1_240, 4_180)),
+    streaming("⠹", "AuditEvents", "scout", MODEL, 31, 410, 76, ACCENT, (2_650, 1_420)),
+    resting("✓", OK, "done", "RenderPreview", "design", MODEL, 51, 492, WARN, (980, 2_640)),
 ])
 
-# 4) pi (vanilla) — main only, no subagent rows / badges
+# 4) stalled main plus a queued worker: empty gauges, clocks instead of TPS, no timing text.
+# The stalled row contributes nothing to tps total, so only LinkAudit's 24 tps shows.
+render("throughput-stalled.png", [
+    header_live(active=3, streaming=2, total_tps=24, total_tok="1.4k", hist=HIST_MAIN, p95=97,
+                ttft_ms=TTFT, prefill_tps=PREFILL),
+    stalled("main", None, MODEL, 6_200, 58, 1_020),
+    waiting("ProbeCache", "scout", MODEL, 47_300, 0, ACCENT, timing=(2_650, 1_420)),
+    streaming("⠙", "LinkAudit", "task", MODEL, 24, 380, GAUGE_FLOOR, DIM, (3_400, 640)),
+])
+
+# 5) pi (vanilla): main only, no subagent rows / badges
 render("throughput-pi.png", [
-    header_live(active=1, streaming=1, total_tps=68, total_tok="1.1k", hist=[95, 60, 80, 72, 88, 65, 90, 70, 82, 68]),
-    wrow("⠙", ACCENT, "main", ACCENT, None, DIM, MODEL, gauge(68, 95), 68, "1.1k"),
+    header_live(active=1, streaming=1, total_tps=68, total_tok="1.1k",
+                hist=[95, 60, 80, 72, 88, 65, 90, 70, 82, 68], p95=94,
+                ttft_ms=TTFT, prefill_tps=PREFILL),
+    streaming("⠙", "main", None, MODEL, 68, 1_100, 68, timing=(TTFT, PREFILL)),
 ])

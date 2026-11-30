@@ -16,6 +16,20 @@ interface SessionThroughput {
 	toolName?: string;
 	messageStartedAt: number;
 	firstTokenAt: number;
+	/** Wall clock of the most recent streamed delta; its gap to now is the stall duration. */
+	lastTokenAt: number;
+	/** Rate in force when the stream fell silent; shown beside the stall clock. */
+	steadyTps: number;
+	/** Wall clock of the newest `turn_start` whose response has not produced a token yet; 0 when idle. */
+	turnStartedAt: number;
+	requestStartedAt: number;
+	/** Last completed measurements. Kept across turns so the panel never blanks them. */
+	ttftMs: number;
+	prefillTokens: number;
+	prefillTps: number;
+	/** The same measurements for the turn in flight; these are what feed the session means. */
+	turnTtftMs: number;
+	turnPrefillTps: number;
 	messageChars: number;
 	messageTokens: number;
 	totalTokens: number;
@@ -40,9 +54,20 @@ const SPARK_LENGTH = 12;
 const MAX_WORKER_ROWS = 8;
 const FAST_TPS = 50;
 const MEDIUM_TPS = 20;
+const FAST_TTFT_MS = 1_000;
+const MEDIUM_TTFT_MS = 3_000;
+const FAST_PREFILL_TPS = 2_000;
+const MEDIUM_PREFILL_TPS = 500;
+const MAX_TTFT_MS = 600_000;
+/** Shortest TTFT window a prefill rate can be derived from; a cached prompt answers faster than it reads. */
+const MIN_PREFILL_MS = 200;
+/** Silence in an open stream after which a row reports a stall instead of the averaged rate. */
+const STALL_MS = 1_000;
 const GAUGE_FLOOR = 40;
 const WORKER_GAUGE_WIDTH = 9;
 const AGENT_BADGE_WIDTH = 8;
+const TIMING_BUDGET = 28;
+const TIMING_MIN_COLS = 108;
 const TRACK = "·";
 const BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 const PARTIAL_BLOCKS = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
@@ -84,6 +109,18 @@ function speedColor(theme: Theme, tps: number, text: string): string {
 	return theme.fg("error", text);
 }
 
+function latencyColor(theme: Theme, ms: number, text: string): string {
+	if (ms <= FAST_TTFT_MS) return theme.fg("success", text);
+	if (ms <= MEDIUM_TTFT_MS) return theme.fg("warning", text);
+	return theme.fg("error", text);
+}
+
+function prefillColor(theme: Theme, tps: number, text: string): string {
+	if (tps >= FAST_PREFILL_TPS) return theme.fg("success", text);
+	if (tps >= MEDIUM_PREFILL_TPS) return theme.fg("warning", text);
+	return theme.fg("error", text);
+}
+
 function formatRate(tps: number): string {
 	if (tps < 10) return tps.toFixed(1);
 	if (tps < 100) return tps.toFixed(0);
@@ -96,6 +133,19 @@ function formatTokens(tokens: number): string {
 	return Math.round(tokens).toString();
 }
 
+function formatDuration(ms: number): string {
+	if (ms < 1_000) return `${Math.round(ms)}ms`;
+	if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
+	return `${Math.floor(ms / 60_000)}m${String(Math.round((ms % 60_000) / 1_000)).padStart(2, "0")}s`;
+}
+
+function formatCompactRate(rate: number): string {
+	if (rate >= 1_000_000) return `${(rate / 1_000_000).toFixed(1)}m`;
+	if (rate >= 10_000) return `${Math.round(rate / 1_000)}k`;
+	if (rate >= 1_000) return `${(rate / 1_000).toFixed(1)}k`;
+	return Math.round(rate).toString();
+}
+
 function truncate(value: string, width: number): string {
 	if (value.length <= width) return value;
 	if (width <= 1) return value.slice(0, width);
@@ -104,6 +154,58 @@ function truncate(value: string, width: number): string {
 
 function pad(value: string, width: number): string {
 	return truncate(value, width).padEnd(width);
+}
+
+function visibleLength(text: string): number {
+	return text.replace(/\u001b\[[0-9;]*m/g, "").length;
+}
+
+const RESET = "\u001b[0m";
+
+// The panel is a fixed block above the editor, so no line may reach the terminal edge and wrap: the
+// tail is clipped instead. Colour escapes are copied without counting, and the reset goes last in case
+// the cut lands inside a coloured span.
+function clipLine(line: string, cols: number): string {
+	if (visibleLength(line) <= cols) return line;
+	let out = "";
+	let visible = 0;
+	for (let index = 0; index < line.length; index++) {
+		const char = line[index];
+		if (char === "\u001b") {
+			const end = line.indexOf("m", index);
+			if (end === -1) break;
+			out += line.slice(index, end + 1);
+			index = end;
+			continue;
+		}
+		if (visible >= cols - 1) break;
+		out += char;
+		visible++;
+	}
+	return `${out}…${RESET}`;
+}
+
+interface HeaderGroup {
+	readonly text: string;
+	/** Leaves the header first when it overflows, largest value first; `0` never leaves. */
+	readonly dropRank: number;
+}
+
+// The header is trimmed, never wrapped. Groups leave from the least informative to the most, so the
+// timing group is the last thing standing and the line always stays on one row.
+function fitHeader(cols: number, groups: readonly HeaderGroup[]): string[] {
+	const kept = [...groups];
+	for (;;) {
+		const texts = kept.map((group) => group.text);
+		if (kept.length === 0 || visibleLength(texts.join(" ")) <= cols) return texts;
+		let cheapest = -1;
+		for (let i = 0; i < kept.length; i++) {
+			const dropRank = kept[i].dropRank;
+			if (dropRank > 0 && (cheapest === -1 || dropRank > kept[cheapest].dropRank)) cheapest = i;
+		}
+		if (cheapest === -1) return texts;
+		kept.splice(cheapest, 1);
+	}
 }
 
 function renderGauge(theme: Theme, tps: number, scale: number, width: number): string {
@@ -272,10 +374,121 @@ function outputTokens(message: unknown): number | undefined {
 	return typeof usage.output === "number" && usage.output > 0 ? usage.output : undefined;
 }
 
+function promptTokens(message: unknown): number {
+	if (message === null || typeof message !== "object" || !("usage" in message)) return 0;
+	const usage = message.usage;
+	if (usage === null || typeof usage !== "object") return 0;
+	let total = 0;
+	if ("input" in usage && typeof usage.input === "number" && usage.input > 0) total += usage.input;
+	if ("cacheRead" in usage && typeof usage.cacheRead === "number" && usage.cacheRead > 0) {
+		total += usage.cacheRead;
+	}
+	if ("cacheWrite" in usage && typeof usage.cacheWrite === "number" && usage.cacheWrite > 0) {
+		total += usage.cacheWrite;
+	}
+	return total;
+}
+
+function requestStartedAt(message: unknown): number {
+	if (message === null || typeof message !== "object" || !("timestamp" in message)) return 0;
+	const value = message.timestamp;
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+// TTFT is measured from the provider request start (`message.timestamp`) to the first streamed
+// delta; prefill speed is the prompt tokens processed inside that window. Both are published to the
+// session as soon as they are known and stay there until a later turn replaces them.
+function updateTiming(session: SessionThroughput, message: unknown): void {
+	if (session.requestStartedAt === 0) session.requestStartedAt = requestStartedAt(message);
+	const tokens = promptTokens(message);
+	if (tokens > 0) session.prefillTokens = tokens;
+	if (session.firstTokenAt === 0 || session.requestStartedAt === 0) return;
+	const ttft = session.firstTokenAt - session.requestStartedAt;
+	if (ttft <= 0 || ttft > MAX_TTFT_MS) return;
+	session.turnTtftMs = ttft;
+	session.ttftMs = ttft;
+	if (session.prefillTokens > 0 && ttft >= MIN_PREFILL_MS) {
+		session.turnPrefillTps = (session.prefillTokens * 1_000) / ttft;
+		session.prefillTps = session.turnPrefillTps;
+	}
+}
+
+// The window between a request going out and the first streamed delta: `wait` while the provider has
+// not answered, `prefill` once the response has started. Rendered live, so a stalled request reads as
+// a rising clock instead of a stream running at 0 tps.
+function pendingInfo(
+	session: SessionThroughput,
+	timestamp: number,
+): { label: string; ms: number } | undefined {
+	if (session.firstTokenAt > 0) return undefined;
+	const anchor = session.requestStartedAt || session.turnStartedAt;
+	if (anchor === 0) return undefined;
+	return { label: session.messageOpen ? "prefill" : "wait", ms: Math.max(0, timestamp - anchor) };
+}
+
+// A stream that stops delivering is not a stream running slowly: the average over the whole response
+// decays for minutes, so the row reports the silence itself and the rate the stream lost.
+function stallInfo(
+	session: SessionThroughput,
+	timestamp: number,
+): { label: string; ms: number } | undefined {
+	if (session.phase !== "streaming" || session.firstTokenAt === 0 || session.lastTokenAt === 0) {
+		return undefined;
+	}
+	const gap = timestamp - session.lastTokenAt;
+	return gap >= STALL_MS ? { label: "stall", ms: gap } : undefined;
+}
+
+function clearPending(session: SessionThroughput): void {
+	session.turnStartedAt = 0;
+	session.requestStartedAt = 0;
+}
+
+function timingSegment(
+	theme: Theme,
+	session: SessionThroughput,
+	showTiming: boolean,
+	separator: string,
+): string {
+	if (!showTiming) return "";
+	const parts: string[] = [];
+	if (session.ttftMs > 0) {
+		parts.push(
+			`${theme.fg("dim", "ttft")} ${latencyColor(theme, session.ttftMs, formatDuration(session.ttftMs))}`,
+		);
+	}
+	if (session.prefillTps > 0) {
+		parts.push(
+			`${theme.fg("dim", "prefill")} ${prefillColor(theme, session.prefillTps, formatCompactRate(session.prefillTps))}`,
+		);
+	}
+	return parts.length === 0 ? "" : ` ${separator} ${parts.join(` ${separator} `)}`;
+}
+
+function clockSegment(theme: Theme, pending: { label: string; ms: number }): string {
+	return `${theme.fg("dim", pending.label)} ${latencyColor(theme, pending.ms, formatDuration(pending.ms))}`;
+}
+
+function stallSegment(
+	theme: Theme,
+	stalled: { label: string; ms: number },
+	steadyTps: number,
+	separator: string,
+): string {
+	const clock = clockSegment(theme, stalled);
+	if (steadyTps <= 0) return clock;
+	return `${clock} ${separator} ${speedColor(theme, steadyTps, `${formatRate(steadyTps)} tps`)}`;
+}
+
 function currentRate(session: SessionThroughput, timestamp: number): number {
 	if (session.phase !== "streaming" || session.firstTokenAt === 0) return session.tps;
 	const elapsedSeconds = (timestamp - session.firstTokenAt) / 1_000;
 	return elapsedSeconds >= 0.1 ? session.messageTokens / elapsedSeconds : 0;
+}
+
+/** The rate a row may claim: a stalled stream reports no rate at all, only its silence. */
+function displayRate(session: SessionThroughput, timestamp: number): number {
+	return stallInfo(session, timestamp) === undefined ? currentRate(session, timestamp) : 0;
 }
 const AGENT_BADGE_TRUNCATIONS: Record<string, string> = {
 	designer: "design",
@@ -316,11 +529,17 @@ export default function throughput(pi: ExtensionAPI): void {
 	const mainP95 = new P2Quantile(0.95);
 	const nameToAgent = new Map<string, string>();
 	let mainStats = { last: 0, mean: 0, p95: 0 };
+	const mainTiming = { ttft: 0, prefill: 0 };
+	let ttftCount = 0;
+	let ttftSum = 0;
+	let prefillCount = 0;
+	let prefillSum = 0;
 	let cachedCols = -1;
 	let cachedLabelWidth = 0;
 	let cachedModelWidth = 0;
+	let cachedShowTiming = false;
 
-	function recordMainTps(tps: number): void {
+	function recordMainSample(tps: number, ttftMs: number, prefillTps: number): void {
 		mainSpark.push(tps);
 		if (mainSpark.length > SPARK_LENGTH) mainSpark.shift();
 		mainCount++;
@@ -329,6 +548,16 @@ export default function throughput(pi: ExtensionAPI): void {
 		mainStats.last = tps;
 		mainStats.mean = mainCount > 0 ? mainSum / mainCount : 0;
 		mainStats.p95 = mainP95.quantile();
+		if (ttftMs > 0) {
+			ttftCount++;
+			ttftSum += ttftMs;
+			mainTiming.ttft = ttftSum / ttftCount;
+		}
+		if (prefillTps > 0) {
+			prefillCount++;
+			prefillSum += prefillTps;
+			mainTiming.prefill = prefillSum / prefillCount;
+		}
 	}
 
 	function removeCurrentState(): void {
@@ -360,6 +589,15 @@ export default function throughput(pi: ExtensionAPI): void {
 			phase: "waiting",
 			messageStartedAt: 0,
 			firstTokenAt: 0,
+			lastTokenAt: 0,
+			steadyTps: 0,
+			turnStartedAt: 0,
+			requestStartedAt: 0,
+			ttftMs: 0,
+			prefillTokens: 0,
+			prefillTps: 0,
+			turnTtftMs: 0,
+			turnPrefillTps: 0,
 			messageChars: 0,
 			messageTokens: 0,
 			totalTokens: 0,
@@ -390,28 +628,41 @@ export default function throughput(pi: ExtensionAPI): void {
 		modelWidth: number,
 		scale: number,
 		timestamp: number,
-	): string | undefined {
-		const label = theme.fg("accent", pad("main", labelWidth));
+		showTiming: boolean,
+	): string {
+		const label = pad("main", labelWidth);
 		const badge = " ".repeat(AGENT_BADGE_WIDTH);
 		const model = theme.fg("dim", pad(`${main.model}:${main.thinkingLevel}`, modelWidth));
 		const dimSeparator = theme.fg("dim", "·");
+		const pending = pendingInfo(main, timestamp);
+		const stalled = pending === undefined ? stallInfo(main, timestamp) : undefined;
+		const clock = pending ?? stalled;
+		// A stalled row spends its width on the clock: keeping the previous turn's timings alongside it
+		// pushes the line past the terminal, and the clock is the number that matters while stalled.
+		const timing = timingSegment(theme, main, showTiming && stalled === undefined, dimSeparator);
 
-		if (main.phase === "streaming") {
-			const tps = currentRate(main, timestamp);
-			const icon = theme.fg("accent", SPINNER[uiTick % SPINNER.length]);
+		if (main.phase === "streaming" || clock !== undefined) {
+			const tps = clock === undefined ? currentRate(main, timestamp) : 0;
+			const icon = theme.fg(stalled === undefined ? "accent" : "warning", SPINNER[uiTick % SPINNER.length]);
 			const gauge = renderGauge(theme, tps, scale, WORKER_GAUGE_WIDTH);
-			const rate = speedColor(theme, tps, `${formatRate(tps)} tps`);
-			const tokens = formatTokens(main.messageTokens);
-			return `${icon} ${label}  ${badge}  ${model}  ${gauge} ${rate} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
+			const rate =
+				pending !== undefined
+					? clockSegment(theme, pending)
+					: stalled !== undefined
+						? stallSegment(theme, stalled, main.steadyTps, dimSeparator)
+						: speedColor(theme, tps, `${formatRate(tps)} tps`);
+			const tokens = formatTokens(pending ? main.totalTokens : main.messageTokens);
+			return `${icon} ${theme.fg("accent", label)}  ${badge}  ${model}  ${gauge} ${rate}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
 		}
 
 		if (main.phase === "tool") {
 			const tool = truncate(main.toolName ?? "tool", 18);
 			const tokens = formatTokens(main.totalTokens);
-			return `${theme.fg("warning", "◇")} ${label}  ${badge}  ${model}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(mainStats.last)} tps ${dimSeparator} ${tokens} tok`)}`;
+			return `${theme.fg("warning", "◇")} ${theme.fg("accent", label)}  ${badge}  ${model}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(mainStats.last)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
 		}
 
-		return undefined;
+		const tokens = formatTokens(main.totalTokens);
+		return `${theme.fg("dim", "·")} ${theme.fg("dim", label)}  ${badge}  ${model}  ${theme.fg("dim", `idle ${dimSeparator} last ${formatRate(mainStats.last)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
 	}
 
 	function workerRow(
@@ -421,31 +672,41 @@ export default function throughput(pi: ExtensionAPI): void {
 		modelWidth: number,
 		scale: number,
 		timestamp: number,
+		showTiming: boolean,
 	): string {
 		const label = pad(worker.label, labelWidth);
 		const model = pad(`${worker.model}:${worker.thinkingLevel}`, modelWidth);
 		const badge = renderAgentBadge(theme, nameToAgent.get(worker.label));
 		const totalTokens = formatTokens(worker.totalTokens + (worker.messageOpen ? worker.messageTokens : 0));
 		const dimSeparator = theme.fg("dim", "·");
+		const pending = pendingInfo(worker, timestamp);
+		const stalled = pending === undefined ? stallInfo(worker, timestamp) : undefined;
+		const clock = pending ?? stalled;
+		const timing = timingSegment(theme, worker, showTiming && stalled === undefined, dimSeparator);
 
-		if (worker.phase === "streaming") {
-			const tps = currentRate(worker, timestamp);
-			const icon = theme.fg("accent", SPINNER[uiTick % SPINNER.length]);
+		if (worker.phase === "streaming" || (clock !== undefined && worker.phase === "waiting")) {
+			const tps = clock === undefined ? currentRate(worker, timestamp) : 0;
+			const icon = theme.fg(stalled === undefined ? "accent" : "warning", SPINNER[uiTick % SPINNER.length]);
 			const gauge = renderGauge(theme, tps, scale, WORKER_GAUGE_WIDTH);
-			const rate = speedColor(theme, tps, `${formatRate(tps)} tps`);
-			return `${icon} ${theme.fg("accent", label)}  ${badge}  ${theme.fg("dim", model)}  ${gauge} ${rate} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
+			const rate =
+				pending !== undefined
+					? clockSegment(theme, pending)
+					: stalled !== undefined
+						? stallSegment(theme, stalled, worker.steadyTps, dimSeparator)
+						: speedColor(theme, tps, `${formatRate(tps)} tps`);
+			return `${icon} ${theme.fg("accent", label)}  ${badge}  ${theme.fg("dim", model)}  ${gauge} ${rate}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 		}
 
 		if (worker.phase === "tool") {
 			const tool = truncate(worker.toolName ?? "tool", 18);
-			return `${theme.fg("warning", "◇")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(worker.tps)} tps ${dimSeparator} ${totalTokens} tok`)}`;
+			return `${theme.fg("warning", "◇")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(worker.tps)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 		}
 
 		if (worker.phase === "complete") {
-			return `${theme.fg("success", "✓")} ${theme.fg("dim", label)}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `done ${dimSeparator} ${formatRate(worker.tps)} tps ${dimSeparator} ${totalTokens} tok`)}`;
+			return `${theme.fg("success", "✓")} ${theme.fg("dim", label)}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `done ${dimSeparator} ${formatRate(worker.tps)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 		}
 
-		return `${theme.fg("dim", "·")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `waiting ${dimSeparator} last ${formatRate(worker.tps)} tps ${dimSeparator} ${totalTokens} tok`)}`;
+		return `${theme.fg("dim", "·")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `waiting ${dimSeparator} last ${formatRate(worker.tps)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 	}
 
 	function renderPanel(ctx: ExtensionContext): void {
@@ -459,11 +720,9 @@ export default function throughput(pi: ExtensionAPI): void {
 				if (right.phase === "complete" && left.phase !== "complete") return -1;
 				return left.order - right.order;
 			});
-		if (workers.includes(main) || registry.sessions.size !== workers.length + 1) {
-			console.error("[omp-tp-anomaly]", JSON.stringify({ mainSid: main.sessionId, mainRole: main.role, regSize: registry.sessions.size, workersLen: workers.length, entries: [...registry.sessions.values()].map((s) => ({ sid: s.sessionId, role: s.role, label: s.label, phase: s.phase, tps: s.tps.toFixed(1), tok: s.totalTokens + (s.messageOpen ? s.messageTokens : 0) })) }));
-		}
 
-		const mainActive = main.phase === "streaming" || main.phase === "tool";
+		const mainActive =
+			main.phase === "streaming" || main.phase === "tool" || pendingInfo(main, timestamp) !== undefined;
 		let activeCount = mainActive ? 1 : 0;
 		let streamingCount = 0;
 		let aggregateTps = 0;
@@ -471,7 +730,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		let scale = GAUGE_FLOOR;
 		if (main.phase === "streaming") {
 			streamingCount++;
-			const tps = currentRate(main, timestamp);
+			const tps = displayRate(main, timestamp);
 			aggregateTps += tps;
 			scale = Math.max(scale, tps);
 		}
@@ -481,52 +740,81 @@ export default function throughput(pi: ExtensionAPI): void {
 			activeCount++;
 			if (worker.phase === "streaming") {
 				streamingCount++;
-				const tps = currentRate(worker, timestamp);
+				const tps = displayRate(worker, timestamp);
 				aggregateTps += tps;
 				scale = Math.max(scale, tps);
 			}
 		}
 
 		const theme = ctx.ui.theme;
-		const cols = process.stdout.columns ?? 100;
+		// The widget is drawn one column in, so the last column is not available to the panel.
+		const cols = Math.max(20, (process.stdout.columns ?? 100) - 1);
 		if (cols !== cachedCols) {
 			cachedCols = cols;
 			const terminalWidth = Math.max(60, cols);
-			cachedLabelWidth = Math.min(24, Math.max(12, Math.floor((terminalWidth - 58) * 0.45)));
-			cachedModelWidth = Math.min(24, Math.max(14, terminalWidth - cachedLabelWidth - 65));
+			cachedShowTiming = terminalWidth >= TIMING_MIN_COLS;
+			const timingReserve = cachedShowTiming ? TIMING_BUDGET : 0;
+			cachedLabelWidth = Math.min(
+				24,
+				Math.max(12, Math.floor((terminalWidth - 58 - timingReserve) * 0.45)),
+			);
+			cachedModelWidth = Math.min(
+				24,
+				Math.max(14, terminalWidth - cachedLabelWidth - 65 - timingReserve),
+			);
 		}
 		const labelWidth = cachedLabelWidth;
 		const modelWidth = cachedModelWidth;
-		const headerParts: string[] = [theme.fg("accent", "Throughput")];
+		const dot = theme.fg("dim", "·");
+		const groups: HeaderGroup[] = [{ text: theme.fg("accent", "Throughput"), dropRank: 0 }];
 		if (mainCount > 0) {
-			headerParts.push(
-				renderSparkline(theme, mainSpark),
-				`${speedColor(theme, mainStats.last, formatRate(mainStats.last))} ${theme.fg("dim", "tps")}`,
-				theme.fg("dim", "·"),
-				`${theme.fg("dim", "μ")} ${speedColor(theme, mainStats.mean, formatRate(mainStats.mean))}`,
-				theme.fg("dim", "·"),
-				`${theme.fg("dim", "p95")} ${speedColor(theme, mainStats.p95, formatRate(mainStats.p95))}`,
+			groups.push(
+				{ text: renderSparkline(theme, mainSpark), dropRank: 55 },
+				{
+					text: `${speedColor(theme, mainStats.last, formatRate(mainStats.last))} ${theme.fg("dim", "tps")}`,
+					dropRank: 40,
+				},
+				{
+					text: `${dot} ${theme.fg("dim", "μ")} ${speedColor(theme, mainStats.mean, formatRate(mainStats.mean))}`,
+					dropRank: 45,
+				},
+				{
+					text: `${dot} ${theme.fg("dim", "p95")} ${speedColor(theme, mainStats.p95, formatRate(mainStats.p95))}`,
+					dropRank: 90,
+				},
 			);
 		}
-		headerParts.push(
-			theme.fg("dim", "·"),
-			`${activeCount} active`,
-			theme.fg("dim", "·"),
-			`${streamingCount} streaming`,
-			theme.fg("dim", "·"),
-			`${speedColor(theme, aggregateTps, formatRate(aggregateTps))} ${theme.fg("dim", "tps total")}`,
-			theme.fg("dim", "·"),
-			theme.fg("dim", `${formatTokens(aggregateTokens)} tok`),
+		if (cachedShowTiming && ttftCount > 0) {
+			groups.push({
+				text: `${dot} ${theme.fg("dim", "ttft μ")} ${latencyColor(theme, mainTiming.ttft, formatDuration(mainTiming.ttft))}`,
+				dropRank: 10,
+			});
+		}
+		if (cachedShowTiming && prefillCount > 0) {
+			groups.push({
+				text: `${dot} ${theme.fg("dim", "prefill μ")} ${prefillColor(theme, mainTiming.prefill, formatCompactRate(mainTiming.prefill))}`,
+				dropRank: 20,
+			});
+		}
+		groups.push(
+			{ text: `${dot} ${activeCount} active`, dropRank: 60 },
+			{ text: `${dot} ${streamingCount} streaming`, dropRank: 70 },
+			{
+				text: `${dot} ${speedColor(theme, aggregateTps, formatRate(aggregateTps))} ${theme.fg("dim", "tps total")}`,
+				dropRank: 80,
+			},
+			{ text: `${dot} ${theme.fg("dim", `${formatTokens(aggregateTokens)} tok`)}`, dropRank: 50 },
 		);
-		const header = headerParts.join(" ");
+		const header = fitHeader(cols, groups).join(" ");
 
 		const shownWorkers = workers.slice(0, MAX_WORKER_ROWS);
-		const mainLine = mainRow(theme, main, labelWidth, modelWidth, scale, timestamp);
 		const lines = [
 			header,
-			...(mainLine ? [mainLine] : []),
-			...shownWorkers.map((worker) => workerRow(theme, worker, labelWidth, modelWidth, scale, timestamp)),
-		];
+			mainRow(theme, main, labelWidth, modelWidth, scale, timestamp, cachedShowTiming),
+			...shownWorkers.map((worker) =>
+				workerRow(theme, worker, labelWidth, modelWidth, scale, timestamp, cachedShowTiming),
+			),
+		].map((line) => clipLine(line, cols));
 		if (workers.length > shownWorkers.length) {
 			lines.push(theme.fg("dim", `  … ${workers.length - shownWorkers.length} more workers`));
 		}
@@ -563,6 +851,12 @@ export default function throughput(pi: ExtensionAPI): void {
 			mainStats.last = 0;
 			mainStats.mean = 0;
 			mainStats.p95 = 0;
+			ttftCount = 0;
+			ttftSum = 0;
+			prefillCount = 0;
+			prefillSum = 0;
+			mainTiming.ttft = 0;
+			mainTiming.prefill = 0;
 			startUi(ctx);
 		}
 	});
@@ -579,6 +873,16 @@ export default function throughput(pi: ExtensionAPI): void {
 		}
 	});
 
+	// Marks the request as in flight, which is the earliest point the panel can say anything about it.
+	// The previous response's first-token stamp is cleared here too: it is what tells `pendingInfo` that
+	// this request is still waiting, so leaving it set would hide the clock from the second turn on.
+	pi.on("turn_start", (event, ctx) => {
+		const current = ensureState(ctx);
+		current.turnStartedAt = event.timestamp || Date.now();
+		current.firstTokenAt = 0;
+		current.updatedAt = current.turnStartedAt;
+	});
+
 	pi.on("message_start", (event, ctx) => {
 		if (event.message.role !== "assistant") return;
 		const current = ensureState(ctx);
@@ -587,6 +891,12 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.toolName = undefined;
 		current.messageStartedAt = timestamp;
 		current.firstTokenAt = 0;
+		current.lastTokenAt = 0;
+		current.steadyTps = 0;
+		current.requestStartedAt = requestStartedAt(event.message);
+		current.prefillTokens = 0;
+		current.turnTtftMs = 0;
+		current.turnPrefillTps = 0;
 		current.messageChars = 0;
 		current.messageTokens = 0;
 		current.tps = 0;
@@ -597,17 +907,23 @@ export default function throughput(pi: ExtensionAPI): void {
 	pi.on("message_update", (event, ctx) => {
 		if (event.message.role !== "assistant") return;
 		const delta = event.assistantMessageEvent;
-		if (delta.type !== "text_delta" && delta.type !== "thinking_delta") return;
-		if (!delta.delta) return;
-
+		const isToken =
+			delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta";
 		const current = ensureState(ctx);
 		const timestamp = Date.now();
-		if (current.firstTokenAt === 0) current.firstTokenAt = timestamp;
+		if (isToken) {
+			if (current.firstTokenAt === 0) current.firstTokenAt = timestamp;
+			current.lastTokenAt = timestamp;
+			current.updatedAt = timestamp;
+			updateTiming(current, event.message);
+		}
+		if (delta.type !== "text_delta" && delta.type !== "thinking_delta") return;
+		if (!delta.delta) return;
 		current.messageChars += delta.delta.length;
 		current.messageTokens = outputTokens(event.message) ?? estimateTokens(current.messageChars);
 		const elapsedSeconds = (timestamp - current.firstTokenAt) / 1_000;
 		current.tps = elapsedSeconds >= 0.1 ? current.messageTokens / elapsedSeconds : 0;
-		current.updatedAt = timestamp;
+		if (current.tps > 0) current.steadyTps = current.tps;
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -624,10 +940,12 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.messageOpen = false;
 		current.phase = "waiting";
 		current.updatedAt = timestamp;
+		updateTiming(current, event.message);
 
 		if (current.role === "main" && current.tps > 0) {
-			recordMainTps(current.tps);
+			recordMainSample(current.tps, current.turnTtftMs, current.turnPrefillTps);
 		}
+		clearPending(current);
 	});
 
 	pi.on("tool_execution_start", (event, ctx) => {
@@ -657,6 +975,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.updatedAt = Date.now();
 		current.messageOpen = false;
 		current.toolName = undefined;
+		clearPending(current);
 		if (current.role === "worker") {
 			current.phase = "complete";
 			current.completedAt = current.updatedAt;

@@ -6,6 +6,8 @@ TPS history, and one row per running task subagent.
 
 - **Zero configuration.** Drop it in and it runs.
 - **Zero disk I/O.** All state lives in process memory and is discarded when the process exits.
+- **Sees stalls, not just speed.** A request awaiting its first token and a stream that stops both get a
+  live clock instead of an empty gauge, plus `ttft` and prefill speed per response.
 - **O(1) stats.** Mean and p95 are maintained incrementally (a P² streaming sketch), not recomputed per frame.
 - **Task-subagent aware.** One row per in-flight worker, tagged with its agent type (`scout` / `task` / `designer` / `reviewer` / `librarian` / `sonic`).
 
@@ -23,53 +25,107 @@ The panel has one header line (the session summary) and one row per active parti
 
 **Idle** — a fresh session, nothing streamed yet:
 
-![omp-throughput idle](https://raw.githubusercontent.com/kajeagentspi/omp-throughput/main/docs/img/throughput-idle.png)
+![omp-throughput idle](https://raw.githubusercontent.com/StudentBlake/omp-throughput/main/docs/img/throughput-idle.png)
 
 **Main agent streaming** — the header carries live aggregates and the `main` row shows a live gauge:
 
-![omp-throughput main streaming](https://raw.githubusercontent.com/kajeagentspi/omp-throughput/main/docs/img/throughput-main.png)
+![omp-throughput main streaming](https://raw.githubusercontent.com/StudentBlake/omp-throughput/main/docs/img/throughput-main.png)
 
-**Task subagents running** — once the main agent has completed at least one response the header
-carries the session fingerprint (sparkline of the last 12 completed responses + mean μ + p95),
-and each worker gets a row with its agent-type badge and live gauge:
+**Task subagents running.** Once the main agent has completed at least one response the header carries
+the session fingerprint (sparkline of the last 12 completed responses, mean μ, p95, and the timing
+means), and each worker gets a row with its agent-type badge, live gauge, and latency:
 
-![omp-throughput subagents running](https://raw.githubusercontent.com/kajeagentspi/omp-throughput/main/docs/img/throughput-subagents.png)
+![omp-throughput subagents running](https://raw.githubusercontent.com/StudentBlake/omp-throughput/main/docs/img/throughput-subagents.png)
 
 **On vanilla pi** — main-agent panel only (no subagent rows or badges):
 
-![omp-throughput on vanilla pi](https://raw.githubusercontent.com/kajeagentspi/omp-throughput/main/docs/img/throughput-pi.png)
+![omp-throughput on vanilla pi](https://raw.githubusercontent.com/StudentBlake/omp-throughput/main/docs/img/throughput-pi.png)
 
 ### Row anatomy
 
 ```
- ⠴ IndexPools     task      zai/glm-5.2:max   ▕█████████▏ 42 tps · 780 tok
- ↑ ↑              ↑         ↑                 ↑            ↑
- │ │              │         │                 │            └─ tokens for this message/session
- │ │              │         │                 └─ live TPS gauge (fills relative to the fastest row)
- │ │              │         └─ model + thinking level
- │ │              └─ agent-type badge (scout / task / design / review / libr / sonic)
+ ⠸ IndexPools                task      zai/glm-5.2:max           ▕█████····▏ 42 tps · ttft 1.2s · prefill 4.2k · 780 tok
+ ↑ ↑                         ↑         ↑                         ↑           ↑        ↑           ↑              ↑
+ │ │                         │         │                         │           │        │           │              └─ tokens for this message or session
+ │ │                         │         │                         │           │        │           └─ prompt tokens per second over that same window
+ │ │                         │         │                         │           │        └─ time to first token, last response
+ │ │                         │         │                         │           └─ TPS right now, or a clock: wait / prefill / stall
+ │ │                         │         │                         └─ live TPS gauge, filled against the fastest row
+ │ │                         │         └─ model + thinking level
+ │ │                         └─ agent-type badge (scout / task / design / review / libr / sonic)
  │ └─ worker name (the task name)
- └─ phase icon: ⠴ streaming · ◇ in a tool · ✓ done · · waiting
+ └─ phase icon: ⠸ streaming · ◇ in a tool · ✓ done · · waiting
 ```
+
+### When the model stops producing tokens
+
+A stalled model is not a slow model, so it is never shown as one. While no tokens arrive, the rate cell
+becomes a clock:
+
+| Row | Meaning |
+| --- | --- |
+| `⠹ ProbeCache ⋯ ▕·········▏ wait 47.3s` | request sent, first token not back yet: queued, prefilling, or hung |
+| `⠹ ProbeCache ⋯ ▕·········▏ prefill 12.4s` | the provider opened the response but no token landed, on providers that announce the message first |
+| `⠹ main ⋯ ▕·········▏ stall 6.2s · 58 tps` | the stream went silent mid-response; `58 tps` is the rate it stalled at |
+
+`⋯` stands for the badge and model columns, elided here for width. A stalled row keeps its spinner but
+colours it amber, and a response gap past 1 s is what triggers it: the gauge empties, the row stops
+contributing to `tps total`, and the clock goes green → amber → red as it grows. Tokens resuming
+restores the gauge on the next frame; while a row is stalled it drops its own `ttft`/`prefill` text so
+the clock has room.
+
+![omp-throughput stalled main and queued worker](https://raw.githubusercontent.com/StudentBlake/omp-throughput/main/docs/img/throughput-stalled.png)
+
+### Latency stats
+
+Measured per response from the provider's own request timestamp:
+
+- **`ttft`** — request sent until the first streamed token.
+- **`prefill`** — prompt tokens (input + cache read + cache write) over that same window: how fast the
+  prompt was consumed before the first token.
+
+Every row keeps the values from its last response, and the header carries the session means (`ttft μ`,
+`prefill μ`). `ttft` and the clocks are live; `prefill` lands when the response completes, because
+providers report the prompt size only on the finished message.
 
 ### Header anatomy
 
 ```
- Throughput ··········█▁ 75 tps · μ 77 · p95 80 · 3 active · 2 streaming · 90 tps total · 1.7k tok
-           ↑                      ↑    ↑    ↑    ↑           ↑              ↑              ↑
-           sparkline (last 12)    last  mean p95  active count streaming cnt  sum of live TPS  sum of tokens
+ Throughput ▇▃█▁▅▃▇▂▆▄▇▄ 77 tps · μ 79 · p95 97 · ttft μ 1.8s · prefill μ 3.1k · 4 active · 3 streaming · 149 tps total · 2.9k tok
+            ↑            ↑        ↑      ↑        ↑                              ↑          ↑             ↑               ↑
+            │            │        │      │        │                              │          │             │               └─ tokens across all sessions
+            │            │        │      │        │                              │          │             └─ sum of the live rates, stalled rows excluded
+            │            │        │      │        │                              │          └─ sessions currently producing tokens
+            │            │        │      │        │                              └─ sessions with a live request
+            │            │        │      │        └─ mean time to first token, then mean prefill speed: the timing group
+            │            │        │      └─ P² streaming p95
+            │            │        └─ mean TPS over completed responses
+            │            └─ TPS of the most recent completed response
+            └─ sparkline of the last 12 completed responses
 ```
 
-The sparkline / μ / p95 group appears only once the main agent has completed at least one response.
+The history group appears once the main agent has completed at least one response, the timing group
+once a response has produced a first token. The header is trimmed rather than wrapped: when the
+terminal is tight, groups leave in the order `p95` → `tps total` → `streaming` → `active` → sparkline →
+`tok` → `μ` → last tps, and only then `prefill μ` and `ttft μ`. Rows are clipped at the terminal edge
+for the same reason.
 
 ---
 
 ## Install
 
-**omp** (recommended):
+**omp**, from this repository:
 
 ```bash
-omp install omp-throughput
+omp plugin install github:StudentBlake/omp-throughput
+```
+
+That installs a snapshot of the default branch, so anything not pushed yet is not part of it. To run
+this working tree instead, link a clone:
+
+```bash
+git clone https://github.com/StudentBlake/omp-throughput.git
+omp plugin link ./omp-throughput     # live symlink, picks up edits on /reload
 ```
 
 Restart omp (or run `/reload`) and confirm:
@@ -79,21 +135,18 @@ omp plugin list      # → omp-throughput, enabled
 omp plugin doctor    # → plugin:omp-throughput  ok
 ```
 
-**Vanilla pi:**
+**Vanilla pi**, from a clone:
 
 ```bash
-pi install npm:omp-throughput
+pi install ./omp-throughput
 ```
 
-Confirm with `pi list`. The extension requires `@earendil-works/pi-coding-agent` >= 3.0.0 as an optional peer dependency (both omp and pi already provide it).
+The extension requires `@earendil-works/pi-coding-agent` >= 3.0.0 as an optional peer dependency (both
+omp and pi already provide it). Installing by package name, with `omp install omp-throughput` or
+`pi install npm:omp-throughput`, resolves through npm and gets you the older published build.
 
-**From source / dev:**
-
-```bash
-git clone git@github.com:kajeagentspi/omp-throughput.git
-omp plugin link ./omp-throughput     # omp — live symlink for development
-pi install ./omp-throughput          # vanilla pi
-```
+**Updating:** a git install does not track the branch, so re-run the install command after a push, or
+keep a link and just `git pull` in the clone.
 
 ---
 
@@ -128,7 +181,7 @@ bootstraps from the first 64 samples (exact p95 over the buffer) and then stream
 ```
 omp-throughput/
 ├── extensions/
-│   └── throughput.ts     # the extension (single file, ~700 lines)
+│   └── throughput.ts     # the extension (single file, ~1000 lines)
 ├── docs/
 │   ├── img/              # README screenshots
 │   └── render_shots.py   # regenerates the screenshots
@@ -143,5 +196,5 @@ No build step is required — omp loads the TypeScript extension directly via Bu
 
 - The panel renders every 200 ms while anything is active. When fully idle it still shows the header
   line (with the session sparkline once there is history).
-- If you ever see the same row twice or a doubled total, restart the window — an `[omp-tp-anomaly]`
-  line will appear in the omp debug log with the registry contents.
+- The panel never wraps: the header gives up its least useful groups first (see
+  [Header anatomy](#header-anatomy)) and any row that still overflows is clipped at the terminal edge.
