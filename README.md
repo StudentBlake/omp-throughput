@@ -44,22 +44,24 @@ means), and each worker gets a row with its agent-type badge, live gauge, and la
 ### Row anatomy
 
 ```
- ⠸ IndexPools     task      zai/glm-5.2:max  ▕█████····▏ 42 tps · ttft 1.2s · prefill 4.2k · 780 tok
- ↑ ↑              ↑         ↑                ↑           ↑        ↑           ↑              ↑
- └─ phase icon: ⠸ streaming · ◇ in a tool · ✓ done · · waiting    │           │              │
-   └─ worker name (the task name)            │           │        │           │              │
-                  └─ agent-type badge (scout / task / design / review / libr / sonic)        │
-                            └─ model + thinking level    │        │           │              │
-                                             └─ live TPS gauge, filled against the fastest row
-                                                         └─ TPS right now, or a clock: wait / stall
-                                                                  └─ time to first token, last response
-                                                                              └─ prompt tokens per second over that same window
-                                                                                             └─ tokens for this message or session
+ ⠸ IndexPools     task      zai/glm-5.2:max  ▕█████····▏ 42 tps · ttft 1.2s · prefill 4.2k tps · cache 88% · 780 tok
+ ↑ ↑              ↑         ↑                ↑           ↑        ↑           ↑                  ↑           ↑
+ └─ phase icon: ⠸ streaming · ◇ in a tool · ✓ done · · waiting    │           │                  │           │
+   └─ worker name (the task name)            │           │        │           │                  │           │
+                  └─ agent-type badge (scout / task / design / review / libr / sonic)            │           │
+                            └─ model + thinking level    │        │           │                  │           │
+                                             └─ live TPS gauge, filled against the fastest row   │           │
+                                                         └─ TPS right now, or a clock: wait / stall          │
+                                                                  └─ time to the first thing rendered, last response
+                                                                              └─ prompt tokens per second before the first token
+                                                                                                 └─ share of the prompt served from the prefix cache
+                                                                                                             └─ tokens for this message or session
 ```
 
 The name and model columns take exactly the width their widest entry needs (name 8 to 24 columns,
 model 14 to 32), so nothing is truncated while there is room; a row gives width back only when the
-whole row would otherwise overflow the terminal.
+whole row would otherwise overflow the terminal, and it gives up its timing text before it truncates a
+name or a model (see [Latency stats](#latency-stats)).
 
 ### When the model stops producing tokens
 
@@ -73,9 +75,9 @@ becomes a clock:
 | `⠹ main ⋯ ▕·········▏ stall 6.2s · 58 tps` | the stream went silent mid-response; `58 tps` is the rate it stalled at |
 
 `⋯` stands for the badge and model columns, elided here for width. A stalled row keeps its spinner but
-colours it amber, and a response gap past 1 s is what triggers it: the gauge empties, the row stops
+colors it amber, and a response gap past 1 s is what triggers it: the gauge empties, the row stops
 contributing to `tps total`, and the clock goes green → amber → red as it grows. Tokens resuming
-restores the gauge on the next frame; while a row is stalled it drops its own `ttft`/`prefill` text so
+restores the gauge on the next frame; while a row is stalled it drops its own `ttft`/`prefill`/`cache` text so
 the clock has room.
 
 ![omp-throughput stalled main and queued worker](https://raw.githubusercontent.com/StudentBlake/omp-throughput/main/docs/img/throughput-stalled.png)
@@ -84,35 +86,44 @@ the clock has room.
 
 Measured per response from the provider's own request timestamp:
 
-- **`ttft`** — request sent until the first streamed token.
-- **`prefill`** — prompt tokens (input + cache read + cache write) over that same window: how fast the
-  prompt was consumed before the first token.
+- **`ttft`**: request sent until the first delta that renders, text or a tool call. Thinking tokens do not
+  end the window because they are nothing you can read yet.
+- **`prefill`**: prompt tokens (input + cache read + cache write) over the time until the model produced
+  *anything*, so a thinking model's reasoning time does not deflate the rate.
+- **`cache`**: `cacheRead` over that same prompt, the share the prefix cache served. A backend that reports
+  no caching shows nothing rather than a false `0%`.
 
-Every row keeps the values from its last response, and the header carries the session means (`ttft μ`,
-`prefill μ`). `ttft` and the clocks are live; `prefill` lands when the response completes, because
-providers report the prompt size only on the finished message.
+`ttft` is a duration (`1.8s`), `prefill` carries the `tps` suffix like the decode rate (`3.1k tps`), and
+`cache` is a percentage. Every row keeps the values from its last response, and the header carries the
+session means of the two timing stats (`ttft μ`, `prefill μ`). `ttft` and the clocks update live while
+`prefill` and `cache` land when the response completes, because providers report prompt size and cache
+usage only on the finished message. The header keeps its means compact (`prefill μ 3.1k`) without the
+unit suffix because the header is the tightest line on the screen.
+
+A tight terminal shows fewer of them: a row gives up `cache`, then `prefill`, then `ttft`, and only then
+does it narrow its columns, so the token total is never the thing cut off. Below 108 columns the rows
+carry no timing text at all and spend the width on the rate and the clock.
 
 ### Header anatomy
 
 ```
- Throughput ▇▃█▁▅▃▇▂▆▄▇▄ 77 tps · μ 79 · p95 97 · ttft μ 1.8s · prefill μ 3.1k · 4 active · 3 streaming · 149 tps total · 2.9k tok
-            ↑            ↑        ↑      ↑        ↑                              ↑          ↑             ↑               ↑
-            │            │        │      │        │                              │          │             │               └─ tokens across all sessions
-            │            │        │      │        │                              │          │             └─ sum of the live rates, stalled rows excluded
-            │            │        │      │        │                              │          └─ sessions currently producing tokens
-            │            │        │      │        │                              └─ sessions with a live request
-            │            │        │      │        └─ mean time to first token, then mean prefill speed: the timing group
-            │            │        │      └─ P² streaming p95
-            │            │        └─ mean TPS over completed responses
-            │            └─ TPS of the most recent completed response
-            └─ sparkline of the last 12 completed responses
+ Throughput ▇▃█▁▅▃▇▂▆▄▇▄ 77 tps · μ 79 · ttft μ 1.8s · prefill μ 3.1k · 4 active · 3 streaming · 149 tps total · 2.9k tok
+            ↑            ↑        ↑      ↑                              ↑          ↑             ↑               ↑
+            └─ sparkline of the last 12 completed responses             │          │             │               │
+                         └─ TPS of the most recent completed response   │          │             │               │
+                                  └─ mean TPS over completed responses  │          │             │               │
+                                         └─ mean time to first rendered token, then mean prefill speed           │
+                                                                        └─ sessions with a live request          │
+                                                                                   └─ sessions currently producing tokens
+                                                                                                 └─ sum of the live rates, stalled rows excluded
+                                                                                                                 └─ tokens across all sessions
 ```
 
 The history group appears once the main agent has completed at least one response, the timing group
 once a response has produced a first token. The header is trimmed rather than wrapped: when the
-terminal is tight, groups leave in the order `p95` → `tps total` → `streaming` → `active` → sparkline →
-`tok` → `μ` → last tps, and only then `prefill μ` and `ttft μ`. Rows are clipped at the terminal edge
-for the same reason.
+terminal is tight, groups leave in the order `tps total` → `streaming` → `active` → sparkline → `tok` →
+`μ` → last tps, and only then `prefill μ` and `ttft μ`. A row that still does not fit after giving up its
+timing text is clipped at the terminal edge.
 
 ---
 
@@ -159,24 +170,12 @@ keep a link and just `git pull` in the clone.
 - **In-memory registry.** All sessions (main + workers) register in a single `Map` stored on
   `globalThis[Symbol.for("omp.throughput.registry.v1")]`. Because task subagents run in-process
   with the main, they share this registry. Nothing is written to disk.
-- **Main stats are incremental.** Each completed main response records its TPS into:
-  - a 12-sample ring (the sparkline),
-  - a running sum + count (the mean μ),
-  - a **P² streaming quantile** sketch (the p95).
-  Stats update once per completed message — never per render frame — so the 200 ms UI tick is O(1).
+- **Main stats are incremental.** Each completed main response records its TPS into a 12-sample ring (the
+  sparkline) and a running sum plus count (the mean μ). Stats update once per completed message, never
+  per render frame, so the 200 ms UI tick is O(1).
 - **Agent badges** are read from the `task` tool's own input: a `tool_call` listener reads
   `input.tasks[].name` + `input.tasks[].agent` and maps each worker name to its agent type.
 - **Pruning.** Completed workers stay visible for 3 s, then drop off; stale workers (>10 min) are removed.
-
-### Why a P² sketch for p95?
-
-An exact p95 needs the full sorted history. The P² algorithm (Jain & Chlamtac, 1985) estimates
-a quantile from a stream in O(1) time and constant memory using five markers. This implementation
-bootstraps from the first 64 samples (exact p95 over the buffer) and then streams, giving:
-
-- N ≤ 64: exact (0% error),
-- N ≥ 100: typically < 5%,
-- N ≥ 1000: typically < 1.5%.
 
 ---
 

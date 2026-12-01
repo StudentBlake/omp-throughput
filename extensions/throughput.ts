@@ -16,6 +16,8 @@ interface SessionThroughput {
 	toolName?: string;
 	messageStartedAt: number;
 	firstTokenAt: number;
+	/** Wall clock of the first delta that renders as output (text or a tool call); 0 until then. */
+	firstTextAt: number;
 	/** Wall clock of the most recent streamed delta; its gap to now is the stall duration. */
 	lastTokenAt: number;
 	/** Rate in force when the stream fell silent; shown beside the stall clock. */
@@ -27,6 +29,8 @@ interface SessionThroughput {
 	ttftMs: number;
 	prefillTokens: number;
 	prefillTps: number;
+	/** Share of the prompt served from the prefix cache; 0 while the backend reports no caching. */
+	cacheHitPct: number;
 	/** The same measurements for the turn in flight; these are what feed the session means. */
 	turnTtftMs: number;
 	turnPrefillTps: number;
@@ -58,6 +62,9 @@ const FAST_TTFT_MS = 1_000;
 const MEDIUM_TTFT_MS = 3_000;
 const FAST_PREFILL_TPS = 2_000;
 const MEDIUM_PREFILL_TPS = 500;
+/** Prompt-cache share bands: a cache bust is what turns a fast model into a slow first token. */
+const FAST_CACHE_PCT = 80;
+const MEDIUM_CACHE_PCT = 40;
 const MAX_TTFT_MS = 600_000;
 /** Shortest TTFT window a prefill rate can be derived from; a cached prompt answers faster than it reads. */
 const MIN_PREFILL_MS = 200;
@@ -124,6 +131,12 @@ function prefillColor(theme: Theme, tps: number, text: string): string {
 	return theme.fg("error", text);
 }
 
+function cacheColor(theme: Theme, percent: number, text: string): string {
+	if (percent >= FAST_CACHE_PCT) return theme.fg("success", text);
+	if (percent >= MEDIUM_CACHE_PCT) return theme.fg("warning", text);
+	return theme.fg("error", text);
+}
+
 function formatRate(tps: number): string {
 	if (tps < 10) return tps.toFixed(1);
 	if (tps < 100) return tps.toFixed(0);
@@ -171,8 +184,8 @@ function columnWidth(need: number, min: number, max: number): number {
 const RESET = "\u001b[0m";
 
 // The panel is a fixed block above the editor, so no line may reach the terminal edge and wrap: the
-// tail is clipped instead. Colour escapes are copied without counting, and the reset goes last in case
-// the cut lands inside a coloured span.
+// tail is clipped instead. Color escapes are copied without counting, and the reset goes last in case
+// the cut lands inside a colored span.
 function clipLine(line: string, cols: number): string {
 	if (visibleLength(line) <= cols) return line;
 	let out = "";
@@ -261,103 +274,6 @@ function renderSparkline(theme: Theme, history: readonly number[]): string {
 	return result;
 }
 
-const P2_BOOTSTRAP = 64;
-
-class P2Quantile {
-	private readonly p: number;
-	private readonly dn: number[] = [0, 0, 0, 0, 0];
-	private q: number[] = [];
-	private n: number[] = [];
-	private np: number[] = [];
-	private count = 0;
-	private buf: number[] = [];
-
-	constructor(p: number) {
-		this.p = p;
-		this.dn[1] = p / 2;
-		this.dn[2] = p;
-		this.dn[3] = (1 + p) / 2;
-		this.dn[4] = 1;
-	}
-
-	reset(): void {
-		this.q = [];
-		this.n = [];
-		this.np = [];
-		this.count = 0;
-		this.buf = [];
-	}
-
-	private static quantInSorted(s: number[], f: number): number {
-		return s[Math.min(s.length - 1, Math.max(0, Math.ceil(s.length * f) - 1))];
-	}
-
-	add(x: number): void {
-		if (this.count < P2_BOOTSTRAP) {
-			this.buf.push(x);
-			this.count++;
-			return;
-		}
-		if (this.count === P2_BOOTSTRAP) {
-			const s = [...this.buf].sort((left, right) => left - right);
-			const rank = (f: number): number => Math.min(P2_BOOTSTRAP, Math.max(1, Math.ceil(P2_BOOTSTRAP * f)));
-			this.q = [
-				s[0],
-				P2Quantile.quantInSorted(s, this.p / 2),
-				P2Quantile.quantInSorted(s, this.p),
-				P2Quantile.quantInSorted(s, (1 + this.p) / 2),
-				s[P2_BOOTSTRAP - 1],
-			];
-			this.n = [1, rank(this.p / 2), rank(this.p), rank((1 + this.p) / 2), P2_BOOTSTRAP];
-			this.np = [
-				1,
-				1 + this.dn[1] * (P2_BOOTSTRAP - 1),
-				1 + this.dn[2] * (P2_BOOTSTRAP - 1),
-				1 + this.dn[3] * (P2_BOOTSTRAP - 1),
-				P2_BOOTSTRAP,
-			];
-		}
-		this.count++;
-		let k: number;
-		if (x < this.q[0]) {
-			this.q[0] = x;
-			k = 0;
-		} else if (x > this.q[4]) {
-			this.q[4] = x;
-			k = 3;
-		} else {
-			k = 1;
-			while (k < 4 && x > this.q[k]) k++;
-			k--;
-		}
-		for (let i = k + 1; i < 5; i++) this.n[i]++;
-		for (let i = 0; i < 5; i++) this.np[i] += this.dn[i];
-		for (let i = 1; i <= 3; i++) {
-			const d = this.np[i] - this.n[i];
-			if ((d >= 1 && this.n[i + 1] - this.n[i] > 1) || (d <= -1 && this.n[i - 1] - this.n[i] < -1)) {
-				const sign = d >= 0 ? 1 : -1;
-				const parab =
-					this.q[i] +
-					(sign / (this.n[i + 1] - this.n[i - 1])) *
-						((this.np[i] - this.n[i - 1]) * ((this.q[i + 1] - this.q[i]) / (this.n[i + 1] - this.n[i])) +
-							(this.n[i + 1] - this.np[i]) * ((this.q[i] - this.q[i - 1]) / (this.n[i] - this.n[i - 1])));
-				if (this.q[i - 1] < parab && parab < this.q[i + 1]) this.q[i] = parab;
-				else this.q[i] = this.q[i] + sign * ((this.q[i + sign] - this.q[i]) / (this.n[i + sign] - this.n[i]));
-				this.n[i] += sign;
-			}
-		}
-	}
-
-	quantile(): number {
-		if (this.count === 0) return 0;
-		if (this.count <= P2_BOOTSTRAP) {
-			const s = [...this.buf].sort((left, right) => left - right);
-			return P2Quantile.quantInSorted(s, this.p);
-		}
-		return this.q[2];
-	}
-}
-
 function sessionLabel(ctx: ExtensionContext): string {
 	const explicitName = ctx.sessionManager.getSessionName();
 	if (explicitName) return explicitName;
@@ -382,19 +298,27 @@ function outputTokens(message: unknown): number | undefined {
 	return typeof usage.output === "number" && usage.output > 0 ? usage.output : undefined;
 }
 
-function promptTokens(message: unknown): number {
-	if (message === null || typeof message !== "object" || !("usage" in message)) return 0;
+interface PromptCache {
+	readonly prompt: number;
+	readonly cached: number;
+	readonly wrote: number;
+}
+
+// `input` excludes the tokens that came from the prefix cache on the providers that report them, so the
+// prompt is the sum of all three fields and `cached` is the share that did not have to be read again.
+function promptCache(message: unknown): PromptCache {
+	const size = (usage: object, name: string): number => {
+		const value = (usage as Record<string, unknown>)[name];
+		return typeof value === "number" && value > 0 ? value : 0;
+	};
+	if (message === null || typeof message !== "object" || !("usage" in message)) {
+		return { prompt: 0, cached: 0, wrote: 0 };
+	}
 	const usage = message.usage;
-	if (usage === null || typeof usage !== "object") return 0;
-	let total = 0;
-	if ("input" in usage && typeof usage.input === "number" && usage.input > 0) total += usage.input;
-	if ("cacheRead" in usage && typeof usage.cacheRead === "number" && usage.cacheRead > 0) {
-		total += usage.cacheRead;
-	}
-	if ("cacheWrite" in usage && typeof usage.cacheWrite === "number" && usage.cacheWrite > 0) {
-		total += usage.cacheWrite;
-	}
-	return total;
+	if (usage === null || typeof usage !== "object") return { prompt: 0, cached: 0, wrote: 0 };
+	const cached = size(usage, "cacheRead");
+	const wrote = size(usage, "cacheWrite");
+	return { prompt: size(usage, "input") + cached + wrote, cached, wrote };
 }
 
 function requestStartedAt(message: unknown): number {
@@ -403,22 +327,35 @@ function requestStartedAt(message: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-// TTFT is measured from the provider request start (`message.timestamp`) to the first streamed
-// delta; prefill speed is the prompt tokens processed inside that window. Both are published to the
-// session as soon as they are known and stay there until a later turn replaces them.
-function updateTiming(session: SessionThroughput, message: unknown): void {
+// Two windows share the request start (`message.timestamp`) as their origin. `prefill` runs until the
+// model produces anything at all and is how fast the prompt was consumed. `ttft` runs until it produces
+// something the user can read, so a thinking model's reasoning time counts against `ttft` but not
+// against prefill speed. A response that never renders text (a bare tool call) falls back to its first
+// token once it completes. All of it stays on the session until a later turn replaces it.
+function updateTiming(session: SessionThroughput, message: unknown, final: boolean): void {
 	if (session.requestStartedAt === 0) session.requestStartedAt = requestStartedAt(message);
-	const tokens = promptTokens(message);
-	if (tokens > 0) session.prefillTokens = tokens;
-	if (session.firstTokenAt === 0 || session.requestStartedAt === 0) return;
-	const ttft = session.firstTokenAt - session.requestStartedAt;
+	const cache = promptCache(message);
+	if (cache.prompt > 0) {
+		session.prefillTokens = cache.prompt;
+		session.cacheHitPct =
+			cache.cached > 0 || cache.wrote > 0 ? (cache.cached / cache.prompt) * 100 : 0;
+	}
+	if (session.requestStartedAt === 0) return;
+
+	if (session.firstTokenAt > 0 && session.prefillTokens > 0) {
+		const prefillMs = session.firstTokenAt - session.requestStartedAt;
+		if (prefillMs >= MIN_PREFILL_MS) {
+			session.turnPrefillTps = (session.prefillTokens * 1_000) / prefillMs;
+			session.prefillTps = session.turnPrefillTps;
+		}
+	}
+
+	const answerAt = session.firstTextAt !== 0 ? session.firstTextAt : final ? session.firstTokenAt : 0;
+	if (answerAt === 0) return;
+	const ttft = answerAt - session.requestStartedAt;
 	if (ttft <= 0 || ttft > MAX_TTFT_MS) return;
 	session.turnTtftMs = ttft;
 	session.ttftMs = ttft;
-	if (session.prefillTokens > 0 && ttft >= MIN_PREFILL_MS) {
-		session.turnPrefillTps = (session.prefillTokens * 1_000) / ttft;
-		session.prefillTps = session.turnPrefillTps;
-	}
 }
 
 // The window between a request going out and the first streamed delta: `wait` while the provider has
@@ -452,23 +389,38 @@ function clearPending(session: SessionThroughput): void {
 	session.requestStartedAt = 0;
 }
 
+/**
+ * The row's timing group. `level` is how much of it the row can afford: 1 adds `ttft`, 2 also adds
+ * `prefill`, 3 also adds `cache`. A row that will not fit gives up groups in that order before it
+ * starts shrinking the name and model columns, so a tight terminal loses the least useful stat rather
+ * than clipping the tail mid-word.
+ */
 function timingSegment(
 	theme: Theme,
 	session: SessionThroughput,
 	showTiming: boolean,
 	separator: string,
+	level: number,
 ): string {
 	if (!showTiming) return "";
 	const parts: string[] = [];
-	if (session.ttftMs > 0) {
+	if (session.ttftMs > 0 && level >= 1) {
 		parts.push(
 			`${theme.fg("dim", "ttft")} ${latencyColor(theme, session.ttftMs, formatDuration(session.ttftMs))}`,
 		);
 	}
-	if (session.prefillTps > 0) {
+	if (session.prefillTps > 0 && level >= 2) {
 		parts.push(
-			`${theme.fg("dim", "prefill")} ${prefillColor(theme, session.prefillTps, formatCompactRate(session.prefillTps))}`,
+			`${theme.fg("dim", "prefill")} ${prefillColor(
+				theme,
+				session.prefillTps,
+				`${formatCompactRate(session.prefillTps)} tps`,
+			)}`,
 		);
+	}
+	if (session.cacheHitPct > 0 && level >= 3) {
+		const percent = Math.max(1, Math.round(session.cacheHitPct));
+		parts.push(`${theme.fg("dim", "cache")} ${cacheColor(theme, session.cacheHitPct, `${percent}%`)}`);
 	}
 	return parts.length === 0 ? "" : ` ${separator} ${parts.join(` ${separator} `)}`;
 }
@@ -534,9 +486,8 @@ export default function throughput(pi: ExtensionAPI): void {
 	const mainSpark: number[] = [];
 	let mainCount = 0;
 	let mainSum = 0;
-	const mainP95 = new P2Quantile(0.95);
 	const nameToAgent = new Map<string, string>();
-	let mainStats = { last: 0, mean: 0, p95: 0 };
+	let mainStats = { last: 0, mean: 0 };
 	const mainTiming = { ttft: 0, prefill: 0 };
 	let ttftCount = 0;
 	let ttftSum = 0;
@@ -550,10 +501,8 @@ export default function throughput(pi: ExtensionAPI): void {
 		if (mainSpark.length > SPARK_LENGTH) mainSpark.shift();
 		mainCount++;
 		mainSum += tps;
-		mainP95.add(tps);
 		mainStats.last = tps;
 		mainStats.mean = mainCount > 0 ? mainSum / mainCount : 0;
-		mainStats.p95 = mainP95.quantile();
 		if (ttftMs > 0) {
 			ttftCount++;
 			ttftSum += ttftMs;
@@ -600,6 +549,7 @@ export default function throughput(pi: ExtensionAPI): void {
 			phase: "waiting",
 			messageStartedAt: 0,
 			firstTokenAt: 0,
+			firstTextAt: 0,
 			lastTokenAt: 0,
 			steadyTps: 0,
 			turnStartedAt: 0,
@@ -607,6 +557,7 @@ export default function throughput(pi: ExtensionAPI): void {
 			ttftMs: 0,
 			prefillTokens: 0,
 			prefillTps: 0,
+			cacheHitPct: 0,
 			turnTtftMs: 0,
 			turnPrefillTps: 0,
 			messageChars: 0,
@@ -640,6 +591,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		scale: number,
 		timestamp: number,
 		showTiming: boolean,
+		timingLevel: number,
 	): string {
 		const label = pad("main", labelWidth);
 		const badge = " ".repeat(AGENT_BADGE_WIDTH);
@@ -650,7 +602,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		const clock = pending ?? stalled;
 		// A stalled row spends its width on the clock: keeping the previous turn's timings alongside it
 		// pushes the line past the terminal, and the clock is the number that matters while stalled.
-		const timing = timingSegment(theme, main, showTiming && stalled === undefined, dimSeparator);
+		const timing = timingSegment(theme, main, showTiming && stalled === undefined, dimSeparator, timingLevel);
 
 		if (main.phase === "streaming" || clock !== undefined) {
 			const tps = clock === undefined ? currentRate(main, timestamp) : 0;
@@ -684,6 +636,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		scale: number,
 		timestamp: number,
 		showTiming: boolean,
+		timingLevel: number,
 	): string {
 		const label = pad(worker.label, labelWidth);
 		const model = pad(`${worker.model}:${worker.thinkingLevel}`, modelWidth);
@@ -693,7 +646,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		const pending = pendingInfo(worker, timestamp);
 		const stalled = pending === undefined ? stallInfo(worker, timestamp) : undefined;
 		const clock = pending ?? stalled;
-		const timing = timingSegment(theme, worker, showTiming && stalled === undefined, dimSeparator);
+		const timing = timingSegment(theme, worker, showTiming && stalled === undefined, dimSeparator, timingLevel);
 
 		if (worker.phase === "streaming" || (clock !== undefined && worker.phase === "waiting")) {
 			const tps = clock === undefined ? currentRate(worker, timestamp) : 0;
@@ -774,16 +727,20 @@ export default function throughput(pi: ExtensionAPI): void {
 		let labelWidth = labelIdeal;
 		let modelWidth = columnWidth(modelNeed, MODEL_MIN, MODEL_MAX);
 		let rowLines: string[] = [];
-		// Columns take their content width first and give room back only when a row would not fit, so
-		// a four-letter `main` cannot reserve a column that the model string is then truncated for.
+		// Fit ladder: drop timing groups (cache, then prefill, then ttft), then hand back name padding,
+		// then narrow the model column, then the name column. A four-letter `main` never reserves a column
+		// that the model string is then truncated for, and the token total is never clipped.
+		let timingLevel = 3;
 		for (;;) {
 			rowLines = rows.map((row) =>
 				row.role === "main"
-					? mainRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming)
-					: workerRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming),
+					? mainRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming, timingLevel)
+					: workerRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming, timingLevel),
 			);
 			if (Math.max(...rowLines.map(visibleLength)) <= cols) break;
-			if (labelWidth > labelIdeal) {
+			if (timingLevel > 0) {
+				timingLevel--;
+			} else if (labelWidth > labelIdeal) {
 				labelWidth = columnWidth(labelNeed, LABEL_MIN, labelWidth - 2);
 			} else if (modelWidth > MODEL_MIN) {
 				modelWidth = Math.max(MODEL_MIN, modelWidth - 2);
@@ -805,10 +762,6 @@ export default function throughput(pi: ExtensionAPI): void {
 				{
 					text: `${dot} ${theme.fg("dim", "μ")} ${speedColor(theme, mainStats.mean, formatRate(mainStats.mean))}`,
 					dropRank: 45,
-				},
-				{
-					text: `${dot} ${theme.fg("dim", "p95")} ${speedColor(theme, mainStats.p95, formatRate(mainStats.p95))}`,
-					dropRank: 90,
 				},
 			);
 		}
@@ -868,10 +821,8 @@ export default function throughput(pi: ExtensionAPI): void {
 			mainSpark.length = 0;
 			mainCount = 0;
 			mainSum = 0;
-			mainP95.reset();
 			mainStats.last = 0;
 			mainStats.mean = 0;
-			mainStats.p95 = 0;
 			ttftCount = 0;
 			ttftSum = 0;
 			prefillCount = 0;
@@ -901,6 +852,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		const current = ensureState(ctx);
 		current.turnStartedAt = event.timestamp || Date.now();
 		current.firstTokenAt = 0;
+		current.firstTextAt = 0;
 		current.updatedAt = current.turnStartedAt;
 	});
 
@@ -912,6 +864,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.toolName = undefined;
 		current.messageStartedAt = timestamp;
 		current.firstTokenAt = 0;
+		current.firstTextAt = 0;
 		current.lastTokenAt = 0;
 		current.steadyTps = 0;
 		current.requestStartedAt = requestStartedAt(event.message);
@@ -930,13 +883,17 @@ export default function throughput(pi: ExtensionAPI): void {
 		const delta = event.assistantMessageEvent;
 		const isToken =
 			delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta";
+		// Thinking deltas keep the stream alive but there is nothing to read yet, so only text and tool
+		// call deltas stamp the answer timestamp that `ttft` is measured against.
+		const renders = delta.type === "text_delta" || delta.type === "toolcall_delta";
 		const current = ensureState(ctx);
 		const timestamp = Date.now();
 		if (isToken) {
 			if (current.firstTokenAt === 0) current.firstTokenAt = timestamp;
+			if (renders && current.firstTextAt === 0) current.firstTextAt = timestamp;
 			current.lastTokenAt = timestamp;
 			current.updatedAt = timestamp;
-			updateTiming(current, event.message);
+			updateTiming(current, event.message, false);
 		}
 		if (delta.type !== "text_delta" && delta.type !== "thinking_delta") return;
 		if (!delta.delta) return;
@@ -961,7 +918,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.messageOpen = false;
 		current.phase = "waiting";
 		current.updatedAt = timestamp;
-		updateTiming(current, event.message);
+		updateTiming(current, event.message, true);
 
 		if (current.role === "main" && current.tps > 0) {
 			recordMainSample(current.tps, current.turnTtftMs, current.turnPrefillTps);

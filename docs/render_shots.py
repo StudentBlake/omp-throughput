@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Render faithful omp-throughput panel PNGs for the README.
 
-Mirrors extensions/throughput.ts: the same colour bands, number formats, gauge
+Mirrors extensions/throughput.ts: the same color bands, number formats, gauge
 arithmetic, column sizing, header trim ladder and row clipping, so a shot is what the
 panel draws in a terminal of the same width. The panel targets `columns - 1` because the
 widget is indented by one column, so the indent is added while drawing and counted in the
 width check, never while fitting.
 
-Uses omp's real theme colours (sampled from a live omp session):
+Uses omp's real theme colors (sampled from a live omp session):
   accent #00B4FF, dim #6B7280, success #00FF88, bg #0F1216, text #E8ECF4.
 Braille, block and eighth-block glyphs are drawn as primitives, so the font only needs
 the text glyphs; DejaVu Sans Mono is preferred.
@@ -77,12 +77,13 @@ ch = FH * PX                 # cell height (line advance)
 FAST_TPS, MEDIUM_TPS = 50, 20
 FAST_TTFT_MS, MEDIUM_TTFT_MS = 1_000, 3_000
 FAST_PREFILL_TPS, MEDIUM_PREFILL_TPS = 2_000, 500
+FAST_CACHE_PCT, MEDIUM_CACHE_PCT = 80, 40
 TIMING_MIN_COLS = 108
 LABEL_MIN, LABEL_MAX, MODEL_MIN, MODEL_MAX = 8, 24, 14, 32
 GAUGE_W, BADGEW, GAUGE_FLOOR = 9, 8, 40
 COLS = max(20, TERMINAL_COLS - 1)   # the widget is drawn one column in
 SHOW_TIMING = max(60, COLS) >= TIMING_MIN_COLS
-WIDTH = {"label": LABEL_MIN, "model": MODEL_MIN}
+WIDTH = {"label": LABEL_MIN, "model": MODEL_MIN, "timing": 3}
 
 
 def speed_col(v):
@@ -95,6 +96,10 @@ def latency_col(ms):
 
 def prefill_col(tps):
     return OK if tps >= FAST_PREFILL_TPS else WARN if tps >= MEDIUM_PREFILL_TPS else ERR
+
+
+def cache_col(pct):
+    return OK if pct >= FAST_CACHE_PCT else WARN if pct >= MEDIUM_CACHE_PCT else ERR
 
 
 def fmt_rate(tps):
@@ -145,14 +150,21 @@ def text_of(segs):
 
 
 def fit_columns(label_need, model_need, build):
-    """Size the text columns to content, then give room back until every row fits."""
+    """Size the text columns to content, then give room back until every row fits.
+
+    Same ladder as renderPanel(): give up timing groups (cache, then prefill, then ttft), then name
+    padding, then the model column, then the name column.
+    """
     ideal = min(LABEL_MAX, max(LABEL_MIN, label_need))
     WIDTH["label"] = ideal
     WIDTH["model"] = min(MODEL_MAX, max(MODEL_MIN, model_need))
+    WIDTH["timing"] = 3
     for _ in range(40):
         if max(len(text_of(ln)) for ln in build()) <= COLS:
             break
-        if WIDTH["label"] > ideal:
+        if WIDTH["timing"] > 0:
+            WIDTH["timing"] -= 1
+        elif WIDTH["label"] > ideal:
             WIDTH["label"] = max(LABEL_MIN, min(WIDTH["label"] - 2, label_need))
         elif WIDTH["model"] > MODEL_MIN:
             WIDTH["model"] = max(MODEL_MIN, WIDTH["model"] - 2)
@@ -205,14 +217,17 @@ def spark(values):
     return out
 
 
-def timing_segs(ttft_ms, prefill_tps):
-    """` · ttft 1.4s · prefill 3.1k`, from the row's most recent completed response."""
+def timing_segs(ttft_ms, prefill_tps, cache_pct=None):
+    """` · ttft 1.4s · prefill 3.1k tps · cache 97%`, gated by the level fit_columns() settled on."""
+    level = WIDTH["timing"]
     segs = []
-    if ttft_ms:
+    if ttft_ms and level >= 1:
         segs += [(" · ", DIM), ("ttft ", DIM), (fmt_duration(ttft_ms), latency_col(ttft_ms))]
-    if prefill_tps:
+    if prefill_tps and level >= 2:
         segs += [(" · ", DIM), ("prefill ", DIM),
-                 (fmt_compact(prefill_tps), prefill_col(prefill_tps))]
+                 (f"{fmt_compact(prefill_tps)} tps", prefill_col(prefill_tps))]
+    if cache_pct and level >= 3:
+        segs += [(" · ", DIM), ("cache ", DIM), (f"{max(1, round(cache_pct))}%", cache_col(cache_pct))]
     return segs
 
 
@@ -236,7 +251,7 @@ def header_idle():
     ])
 
 
-def header_live(active, streaming, total_tps, total_tok, hist=None, p95=None,
+def header_live(active, streaming, total_tps, total_tok, hist=None,
                 ttft_ms=None, prefill_tps=None):
     """Ranked groups: the highest rank leaves the header first, 0 never leaves."""
     built = []
@@ -250,8 +265,6 @@ def header_live(active, streaming, total_tps, total_tok, hist=None, p95=None,
         add(spark(hist), 55)
         add([(f"{fmt_rate(hist[-1])} ", speed_col(hist[-1])), ("tps", DIM)], 40)
         add(dot() + [("μ ", DIM), (f"{fmt_rate(mean)}", speed_col(mean))], 45)
-        if p95 is not None:
-            add(dot() + [("p95 ", DIM), (f"{fmt_rate(p95)}", speed_col(p95))], 90)
         if ttft_ms and SHOW_TIMING:
             add(dot() + [("ttft μ ", DIM), (fmt_duration(ttft_ms), latency_col(ttft_ms))], 10)
         if prefill_tps and SHOW_TIMING:
@@ -272,7 +285,7 @@ def wrow(icon, icon_col, name, name_col, badg, badg_col, model, gauge_segs, tail
     segs += [("  ", DIM), (pad(model, WIDTH["model"]), DIM), ("  ", DIM)]
     segs += list(gauge_segs or []) + ([(" ", DIM)] if gauge_segs else [])
     segs += tail
-    segs += timing_segs(*(timing or (None, None)))
+    segs += timing_segs(*(timing or (None, None, None)))
     segs += [(" · ", DIM), (f"{fmt_tokens(tok)} ", DIM), ("tok", DIM)]
     return row(segs)
 
@@ -367,14 +380,14 @@ def render(name, lines):
     img = img.resize((px_w // PX, height // PX), Image.LANCZOS)
     path = os.path.join(OUT, name)
     img.save(path)
-    print(f"wrote {path} {img.size} cols={WIDTH['label']}/{WIDTH['model']}")
+    print(f"wrote {path} {img.size} cols={WIDTH['label']}/{WIDTH['model']} timing={WIDTH['timing']}")
     for ln in drawn:
         line = "".join(c for c, _ in ln)
         print(f"  {len(ln):>3} {line}" + ("" if len(ln) <= TERMINAL_COLS else " OVERFLOW"))
 
 
 HIST_MAIN = [88, 72, 95, 60, 80, 70, 92, 65, 85, 75, 90, 77]
-TTFT, PREFILL = 1_840, 3_120
+TTFT, PREFILL, CACHE = 1_840, 3_120, 97
 MODEL_NEED = len(MODEL)
 
 os.makedirs(OUT, exist_ok=True)
@@ -399,31 +412,31 @@ def shot_main():
 def shot_subagents():
     return [
         header_live(active=4, streaming=3, total_tps=149, total_tok="2.9k", hist=HIST_MAIN,
-                    p95=97, ttft_ms=TTFT, prefill_tps=PREFILL),
-        streaming("⠴", "main", None, MODEL, 76, 1_200, 76, timing=(TTFT, PREFILL)),
-        streaming("⠸", "IndexPools", "task", MODEL, 42, 780, 76, DIM, (1_240, 4_180)),
-        streaming("⠹", "AuditEvents", "scout", MODEL, 31, 410, 76, ACCENT, (2_650, 1_420)),
+                    ttft_ms=TTFT, prefill_tps=PREFILL),
+        streaming("⠴", "main", None, MODEL, 76, 1_200, 76, timing=(TTFT, PREFILL, CACHE)),
+        streaming("⠸", "IndexPools", "task", MODEL, 42, 780, 76, DIM, (1_240, 4_180, 88)),
+        streaming("⠹", "AuditEvents", "scout", MODEL, 31, 410, 76, ACCENT, (2_650, 1_420, 64)),
         resting("✓", OK, "done", "RenderPreview", "design", MODEL, 51, 492, WARN,
-                (980, 2_640)),
+                (980, 2_640, 91)),
     ]
 
 
 def shot_stalled():
     return [
         header_live(active=3, streaming=2, total_tps=24, total_tok="1.4k", hist=HIST_MAIN,
-                    p95=97, ttft_ms=TTFT, prefill_tps=PREFILL),
+                    ttft_ms=TTFT, prefill_tps=PREFILL),
         stalled("main", None, MODEL, 6_200, 58, 1_020),
-        waiting("ProbeCache", "scout", MODEL, 47_300, 0, ACCENT, timing=(2_650, 1_420)),
-        streaming("⠙", "LinkAudit", "task", MODEL, 24, 380, GAUGE_FLOOR, DIM, (3_400, 640)),
+        waiting("ProbeCache", "scout", MODEL, 47_300, 0, ACCENT, timing=(2_650, 1_420, 55)),
+        streaming("⠙", "LinkAudit", "task", MODEL, 24, 380, GAUGE_FLOOR, DIM, (3_400, 640, 12)),
     ]
 
 
 def shot_pi():
     return [
         header_live(active=1, streaming=1, total_tps=68, total_tok="1.1k",
-                    hist=[95, 60, 80, 72, 88, 65, 90, 70, 82, 68], p95=94,
+                    hist=[95, 60, 80, 72, 88, 65, 90, 70, 82, 68],
                     ttft_ms=TTFT, prefill_tps=PREFILL),
-        streaming("⠙", "main", None, MODEL, 68, 1_100, 68, timing=(TTFT, PREFILL)),
+        streaming("⠙", "main", None, MODEL, 68, 1_100, 68, timing=(TTFT, PREFILL, CACHE)),
     ]
 
 
