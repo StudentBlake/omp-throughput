@@ -2,15 +2,15 @@
 """Render faithful omp-throughput panel PNGs for the README.
 
 Mirrors extensions/throughput.ts: the same colour bands, number formats, gauge
-arithmetic, column layout, header trim ladder and row clipping, so a shot is what
-the panel draws in a terminal of the same width. The panel targets `columns - 1`
-because the widget is indented by one column, so the indent is added while drawing
-and counted in the width check, never while fitting.
+arithmetic, column sizing, header trim ladder and row clipping, so a shot is what the
+panel draws in a terminal of the same width. The panel targets `columns - 1` because the
+widget is indented by one column, so the indent is added while drawing and counted in the
+width check, never while fitting.
 
 Uses omp's real theme colours (sampled from a live omp session):
   accent #00B4FF, dim #6B7280, success #00FF88, bg #0F1216, text #E8ECF4.
-Braille, block and eighth-block glyphs are drawn as primitives, so the font only
-needs the text glyphs; DejaVu Sans Mono is preferred.
+Braille, block and eighth-block glyphs are drawn as primitives, so the font only needs
+the text glyphs; DejaVu Sans Mono is preferred.
 
     uv run --with pillow docs/render_shots.py
 """
@@ -77,9 +77,12 @@ ch = FH * PX                 # cell height (line advance)
 FAST_TPS, MEDIUM_TPS = 50, 20
 FAST_TTFT_MS, MEDIUM_TTFT_MS = 1_000, 3_000
 FAST_PREFILL_TPS, MEDIUM_PREFILL_TPS = 2_000, 500
-TIMING_BUDGET, TIMING_MIN_COLS = 28, 108
+TIMING_MIN_COLS = 108
+LABEL_MIN, LABEL_MAX, MODEL_MIN, MODEL_MAX = 8, 24, 14, 32
 GAUGE_W, BADGEW, GAUGE_FLOOR = 9, 8, 40
 COLS = max(20, TERMINAL_COLS - 1)   # the widget is drawn one column in
+SHOW_TIMING = max(60, COLS) >= TIMING_MIN_COLS
+WIDTH = {"label": LABEL_MIN, "model": MODEL_MIN}
 
 
 def speed_col(v):
@@ -132,19 +135,6 @@ def pad(value, width):
     return truncate(value, width).ljust(width)
 
 
-def layout(cols):
-    """Label width, model width, and whether the timing group is shown: mirrors renderPanel()."""
-    terminal = max(60, cols)
-    show_timing = terminal >= TIMING_MIN_COLS
-    reserve = TIMING_BUDGET if show_timing else 0
-    label = min(24, max(12, int((terminal - 58 - reserve) * 0.45)))
-    model = min(24, max(14, terminal - label - 65 - reserve))
-    return label, model, show_timing
-
-
-NAMEW, MODEW, SHOW_TIMING = layout(COLS)
-
-
 def row(segs):
     """A line is a list of (text, color) segments."""
     return segs
@@ -152,6 +142,25 @@ def row(segs):
 
 def text_of(segs):
     return "".join(t for t, _ in segs)
+
+
+def fit_columns(label_need, model_need, build):
+    """Size the text columns to content, then give room back until every row fits."""
+    ideal = min(LABEL_MAX, max(LABEL_MIN, label_need))
+    WIDTH["label"] = ideal
+    WIDTH["model"] = min(MODEL_MAX, max(MODEL_MIN, model_need))
+    for _ in range(40):
+        if max(len(text_of(ln)) for ln in build()) <= COLS:
+            break
+        if WIDTH["label"] > ideal:
+            WIDTH["label"] = max(LABEL_MIN, min(WIDTH["label"] - 2, label_need))
+        elif WIDTH["model"] > MODEL_MIN:
+            WIDTH["model"] = max(MODEL_MIN, WIDTH["model"] - 2)
+        elif WIDTH["label"] > LABEL_MIN:
+            WIDTH["label"] = max(LABEL_MIN, WIDTH["label"] - 2)
+        else:
+            break
+    return WIDTH["label"], WIDTH["model"]
 
 
 def fit(groups):
@@ -244,8 +253,7 @@ def header_live(active, streaming, total_tps, total_tok, hist=None, p95=None,
         if p95 is not None:
             add(dot() + [("p95 ", DIM), (f"{fmt_rate(p95)}", speed_col(p95))], 90)
         if ttft_ms and SHOW_TIMING:
-            add(dot() + [("ttft μ ", DIM),
-                         (fmt_duration(ttft_ms), latency_col(ttft_ms))], 10)
+            add(dot() + [("ttft μ ", DIM), (fmt_duration(ttft_ms), latency_col(ttft_ms))], 10)
         if prefill_tps and SHOW_TIMING:
             add(dot() + [("prefill μ ", DIM),
                          (fmt_compact(prefill_tps), prefill_col(prefill_tps))], 20)
@@ -259,9 +267,9 @@ def header_live(active, streaming, total_tps, total_tok, hist=None, p95=None,
 def wrow(icon, icon_col, name, name_col, badg, badg_col, model, gauge_segs, tail, tok,
          timing=None):
     """One session row: icon, name, badge, model, gauge or phase label, rate/clock, timing."""
-    segs = [(icon, icon_col), (" ", DIM), (pad(name, NAMEW), name_col), ("  ", DIM)]
+    segs = [(icon, icon_col), (" ", DIM), (pad(name, WIDTH["label"]), name_col), ("  ", DIM)]
     segs += [(pad(badg, BADGEW), badg_col)] if badg else [(" " * BADGEW, DIM)]
-    segs += [("  ", DIM), (pad(model, MODEW), DIM), ("  ", DIM)]
+    segs += [("  ", DIM), (pad(model, WIDTH["model"]), DIM), ("  ", DIM)]
     segs += list(gauge_segs or []) + ([(" ", DIM)] if gauge_segs else [])
     segs += tail
     segs += timing_segs(*(timing or (None, None)))
@@ -359,7 +367,7 @@ def render(name, lines):
     img = img.resize((px_w // PX, height // PX), Image.LANCZOS)
     path = os.path.join(OUT, name)
     img.save(path)
-    print(f"wrote {path} {img.size} cols={COLS}")
+    print(f"wrote {path} {img.size} cols={WIDTH['label']}/{WIDTH['model']}")
     for ln in drawn:
         line = "".join(c for c, _ in ln)
         print(f"  {len(ln):>3} {line}" + ("" if len(ln) <= TERMINAL_COLS else " OVERFLOW"))
@@ -367,48 +375,67 @@ def render(name, lines):
 
 HIST_MAIN = [88, 72, 95, 60, 80, 70, 92, 65, 85, 75, 90, 77]
 TTFT, PREFILL = 1_840, 3_120
+MODEL_NEED = len(MODEL)
 
 os.makedirs(OUT, exist_ok=True)
-print(f"font: {FONT_PATH} ({COVERAGE}), cols={COLS} label={NAMEW} model={MODEW} "
+print(f"font: {FONT_PATH} ({COVERAGE}), budget={COLS} cols, "
       f"timing={'on' if SHOW_TIMING else 'off'}\n")
 
-# 1) idle: a fresh session, header plus the idle main row
-render("throughput-idle.png", [
-    header_idle(),
-    resting("·", DIM, "idle", "main", None, MODEL, 0, 0),
-])
 
-# 2) main streaming: first response in flight, so no history and no timing yet
-render("throughput-main.png", [
-    header_live(active=1, streaming=1, total_tps=76, total_tok=502),
-    streaming("⠋", "main", None, MODEL, 76, 502, 76),
-])
+def shot_idle():
+    return [
+        header_idle(),
+        resting("·", DIM, "idle", "main", None, MODEL, 0, 0),
+    ]
 
-# 3) subagents running: header carries history, means and timing; mixed worker states.
-# The gauge scale is the fastest streaming row, floored at GAUGE_FLOOR.
-render("throughput-subagents.png", [
-    header_live(active=4, streaming=3, total_tps=149, total_tok="2.9k", hist=HIST_MAIN, p95=97,
-                ttft_ms=TTFT, prefill_tps=PREFILL),
-    streaming("⠴", "main", None, MODEL, 76, 1_200, 76, timing=(TTFT, PREFILL)),
-    streaming("⠸", "IndexPools", "task", MODEL, 42, 780, 76, DIM, (1_240, 4_180)),
-    streaming("⠹", "AuditEvents", "scout", MODEL, 31, 410, 76, ACCENT, (2_650, 1_420)),
-    resting("✓", OK, "done", "RenderPreview", "design", MODEL, 51, 492, WARN, (980, 2_640)),
-])
 
-# 4) stalled main plus a queued worker: empty gauges, clocks instead of TPS, no timing text.
-# The stalled row contributes nothing to tps total, so only LinkAudit's 24 tps shows.
-render("throughput-stalled.png", [
-    header_live(active=3, streaming=2, total_tps=24, total_tok="1.4k", hist=HIST_MAIN, p95=97,
-                ttft_ms=TTFT, prefill_tps=PREFILL),
-    stalled("main", None, MODEL, 6_200, 58, 1_020),
-    waiting("ProbeCache", "scout", MODEL, 47_300, 0, ACCENT, timing=(2_650, 1_420)),
-    streaming("⠙", "LinkAudit", "task", MODEL, 24, 380, GAUGE_FLOOR, DIM, (3_400, 640)),
-])
+def shot_main():
+    return [
+        header_live(active=1, streaming=1, total_tps=76, total_tok=502),
+        streaming("⠋", "main", None, MODEL, 76, 502, 76),
+    ]
 
-# 5) pi (vanilla): main only, no subagent rows / badges
-render("throughput-pi.png", [
-    header_live(active=1, streaming=1, total_tps=68, total_tok="1.1k",
-                hist=[95, 60, 80, 72, 88, 65, 90, 70, 82, 68], p95=94,
-                ttft_ms=TTFT, prefill_tps=PREFILL),
-    streaming("⠙", "main", None, MODEL, 68, 1_100, 68, timing=(TTFT, PREFILL)),
-])
+
+def shot_subagents():
+    return [
+        header_live(active=4, streaming=3, total_tps=149, total_tok="2.9k", hist=HIST_MAIN,
+                    p95=97, ttft_ms=TTFT, prefill_tps=PREFILL),
+        streaming("⠴", "main", None, MODEL, 76, 1_200, 76, timing=(TTFT, PREFILL)),
+        streaming("⠸", "IndexPools", "task", MODEL, 42, 780, 76, DIM, (1_240, 4_180)),
+        streaming("⠹", "AuditEvents", "scout", MODEL, 31, 410, 76, ACCENT, (2_650, 1_420)),
+        resting("✓", OK, "done", "RenderPreview", "design", MODEL, 51, 492, WARN,
+                (980, 2_640)),
+    ]
+
+
+def shot_stalled():
+    return [
+        header_live(active=3, streaming=2, total_tps=24, total_tok="1.4k", hist=HIST_MAIN,
+                    p95=97, ttft_ms=TTFT, prefill_tps=PREFILL),
+        stalled("main", None, MODEL, 6_200, 58, 1_020),
+        waiting("ProbeCache", "scout", MODEL, 47_300, 0, ACCENT, timing=(2_650, 1_420)),
+        streaming("⠙", "LinkAudit", "task", MODEL, 24, 380, GAUGE_FLOOR, DIM, (3_400, 640)),
+    ]
+
+
+def shot_pi():
+    return [
+        header_live(active=1, streaming=1, total_tps=68, total_tok="1.1k",
+                    hist=[95, 60, 80, 72, 88, 65, 90, 70, 82, 68], p95=94,
+                    ttft_ms=TTFT, prefill_tps=PREFILL),
+        streaming("⠙", "main", None, MODEL, 68, 1_100, 68, timing=(TTFT, PREFILL)),
+    ]
+
+
+# label_need is the longest printed name, and the main row always prints `main`.
+SHOTS = [
+    ("throughput-idle.png", shot_idle, 4),
+    ("throughput-main.png", shot_main, 4),
+    ("throughput-subagents.png", shot_subagents, len("RenderPreview")),
+    ("throughput-stalled.png", shot_stalled, len("ProbeCache")),
+    ("throughput-pi.png", shot_pi, 4),
+]
+
+for name, build, label_need in SHOTS:
+    fit_columns(label_need, MODEL_NEED, build)
+    render(name, build())

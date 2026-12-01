@@ -44,18 +44,22 @@ means), and each worker gets a row with its agent-type badge, live gauge, and la
 ### Row anatomy
 
 ```
- ⠸ IndexPools                task      zai/glm-5.2:max           ▕█████····▏ 42 tps · ttft 1.2s · prefill 4.2k · 780 tok
- ↑ ↑                         ↑         ↑                         ↑           ↑        ↑           ↑              ↑
- │ │                         │         │                         │           │        │           │              └─ tokens for this message or session
- │ │                         │         │                         │           │        │           └─ prompt tokens per second over that same window
- │ │                         │         │                         │           │        └─ time to first token, last response
- │ │                         │         │                         │           └─ TPS right now, or a clock: wait / prefill / stall
- │ │                         │         │                         └─ live TPS gauge, filled against the fastest row
- │ │                         │         └─ model + thinking level
- │ │                         └─ agent-type badge (scout / task / design / review / libr / sonic)
- │ └─ worker name (the task name)
- └─ phase icon: ⠸ streaming · ◇ in a tool · ✓ done · · waiting
+ ⠸ IndexPools     task      zai/glm-5.2:max  ▕█████····▏ 42 tps · ttft 1.2s · prefill 4.2k · 780 tok
+ ↑ ↑              ↑         ↑                ↑           ↑        ↑           ↑              ↑
+ └─ phase icon: ⠸ streaming · ◇ in a tool · ✓ done · · waiting    │           │              │
+   └─ worker name (the task name)            │           │        │           │              │
+                  └─ agent-type badge (scout / task / design / review / libr / sonic)        │
+                            └─ model + thinking level    │        │           │              │
+                                             └─ live TPS gauge, filled against the fastest row
+                                                         └─ TPS right now, or a clock: wait / stall
+                                                                  └─ time to first token, last response
+                                                                              └─ prompt tokens per second over that same window
+                                                                                             └─ tokens for this message or session
 ```
+
+The name and model columns take exactly the width their widest entry needs (name 8 to 24 columns,
+model 14 to 32), so nothing is truncated while there is room; a row gives width back only when the
+whole row would otherwise overflow the terminal.
 
 ### When the model stops producing tokens
 
