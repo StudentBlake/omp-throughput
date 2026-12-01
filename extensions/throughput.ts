@@ -66,7 +66,10 @@ const STALL_MS = 1_000;
 const GAUGE_FLOOR = 40;
 const WORKER_GAUGE_WIDTH = 9;
 const AGENT_BADGE_WIDTH = 8;
-const TIMING_BUDGET = 28;
+const LABEL_MIN = 8;
+const LABEL_MAX = 24;
+const MODEL_MIN = 14;
+const MODEL_MAX = 32;
 const TIMING_MIN_COLS = 108;
 const TRACK = "·";
 const BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
@@ -158,6 +161,11 @@ function pad(value: string, width: number): string {
 
 function visibleLength(text: string): number {
 	return text.replace(/\u001b\[[0-9;]*m/g, "").length;
+}
+
+/** A column takes its content width, bounded so rows stay comparable from turn to turn. */
+function columnWidth(need: number, min: number, max: number): number {
+	return Math.min(max, Math.max(min, need));
 }
 
 const RESET = "\u001b[0m";
@@ -535,8 +543,6 @@ export default function throughput(pi: ExtensionAPI): void {
 	let prefillCount = 0;
 	let prefillSum = 0;
 	let cachedCols = -1;
-	let cachedLabelWidth = 0;
-	let cachedModelWidth = 0;
 	let cachedShowTiming = false;
 
 	function recordMainSample(tps: number, ttftMs: number, prefillTps: number): void {
@@ -577,7 +583,12 @@ export default function throughput(pi: ExtensionAPI): void {
 		}
 
 		removeCurrentState();
-		if (registry.mainSessionId === undefined) registry.mainSessionId = sessionId;
+		// The main role is not pinned to the first session in the process: a resume or a session switch
+		// drops the previous main session, and the interactive session that replaces it has to keep the
+		// `main` row and the session means instead of being demoted to a worker named after its chat title.
+		if (registry.mainSessionId === undefined || !registry.sessions.has(registry.mainSessionId)) {
+			registry.mainSessionId = sessionId;
+		}
 		const timestamp = Date.now();
 		state = {
 			sessionId,
@@ -751,20 +762,37 @@ export default function throughput(pi: ExtensionAPI): void {
 		const cols = Math.max(20, (process.stdout.columns ?? 100) - 1);
 		if (cols !== cachedCols) {
 			cachedCols = cols;
-			const terminalWidth = Math.max(60, cols);
-			cachedShowTiming = terminalWidth >= TIMING_MIN_COLS;
-			const timingReserve = cachedShowTiming ? TIMING_BUDGET : 0;
-			cachedLabelWidth = Math.min(
-				24,
-				Math.max(12, Math.floor((terminalWidth - 58 - timingReserve) * 0.45)),
-			);
-			cachedModelWidth = Math.min(
-				24,
-				Math.max(14, terminalWidth - cachedLabelWidth - 65 - timingReserve),
-			);
+			cachedShowTiming = Math.max(60, cols) >= TIMING_MIN_COLS;
 		}
-		const labelWidth = cachedLabelWidth;
-		const modelWidth = cachedModelWidth;
+		const showTiming = cachedShowTiming;
+		const shownWorkers = workers.slice(0, MAX_WORKER_ROWS);
+		const rows = [main, ...shownWorkers];
+		// The main row always prints `main`, so its session name must not widen the column.
+		const labelNeed = Math.max("main".length, ...shownWorkers.map((worker) => worker.label.length));
+		const modelNeed = Math.max(...rows.map((row) => `${row.model}:${row.thinkingLevel}`.length));
+		const labelIdeal = columnWidth(labelNeed, LABEL_MIN, LABEL_MAX);
+		let labelWidth = labelIdeal;
+		let modelWidth = columnWidth(modelNeed, MODEL_MIN, MODEL_MAX);
+		let rowLines: string[] = [];
+		// Columns take their content width first and give room back only when a row would not fit, so
+		// a four-letter `main` cannot reserve a column that the model string is then truncated for.
+		for (;;) {
+			rowLines = rows.map((row) =>
+				row.role === "main"
+					? mainRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming)
+					: workerRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming),
+			);
+			if (Math.max(...rowLines.map(visibleLength)) <= cols) break;
+			if (labelWidth > labelIdeal) {
+				labelWidth = columnWidth(labelNeed, LABEL_MIN, labelWidth - 2);
+			} else if (modelWidth > MODEL_MIN) {
+				modelWidth = Math.max(MODEL_MIN, modelWidth - 2);
+			} else if (labelWidth > LABEL_MIN) {
+				labelWidth = Math.max(LABEL_MIN, labelWidth - 2);
+			} else {
+				break;
+			}
+		}
 		const dot = theme.fg("dim", "·");
 		const groups: HeaderGroup[] = [{ text: theme.fg("accent", "Throughput"), dropRank: 0 }];
 		if (mainCount > 0) {
@@ -784,13 +812,13 @@ export default function throughput(pi: ExtensionAPI): void {
 				},
 			);
 		}
-		if (cachedShowTiming && ttftCount > 0) {
+		if (showTiming && ttftCount > 0) {
 			groups.push({
 				text: `${dot} ${theme.fg("dim", "ttft μ")} ${latencyColor(theme, mainTiming.ttft, formatDuration(mainTiming.ttft))}`,
 				dropRank: 10,
 			});
 		}
-		if (cachedShowTiming && prefillCount > 0) {
+		if (showTiming && prefillCount > 0) {
 			groups.push({
 				text: `${dot} ${theme.fg("dim", "prefill μ")} ${prefillColor(theme, mainTiming.prefill, formatCompactRate(mainTiming.prefill))}`,
 				dropRank: 20,
@@ -807,14 +835,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		);
 		const header = fitHeader(cols, groups).join(" ");
 
-		const shownWorkers = workers.slice(0, MAX_WORKER_ROWS);
-		const lines = [
-			header,
-			mainRow(theme, main, labelWidth, modelWidth, scale, timestamp, cachedShowTiming),
-			...shownWorkers.map((worker) =>
-				workerRow(theme, worker, labelWidth, modelWidth, scale, timestamp, cachedShowTiming),
-			),
-		].map((line) => clipLine(line, cols));
+		const lines = [header, ...rowLines].map((line) => clipLine(line, cols));
 		if (workers.length > shownWorkers.length) {
 			lines.push(theme.fg("dim", `  … ${workers.length - shownWorkers.length} more workers`));
 		}
