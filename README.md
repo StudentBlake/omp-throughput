@@ -61,7 +61,9 @@ means), and each worker gets a row with its agent-type badge, live gauge, and la
 The name and model columns take exactly the width their widest entry needs (name 8 to 24 columns,
 model 14 to 32), so nothing is truncated while there is room; a row gives width back only when the
 whole row would otherwise overflow the terminal, and it gives up its timing text before it truncates a
-name or a model (see [Latency stats](#latency-stats)).
+name or a model (see [Latency stats](#latency-stats)). The stats and the token total start one space
+behind a shared column, the widest activity text the panel has drawn, so they line up across rows and
+stay next to the rate rather than being pinned to the terminal edge.
 
 ### When the model stops producing tokens
 
@@ -77,8 +79,12 @@ becomes a clock:
 `⋯` stands for the badge and model columns, elided here for width. A stalled row keeps its spinner but
 colors it amber, and a response gap past 1 s is what triggers it: the gauge empties, the row stops
 contributing to `tps total`, and the clock goes green → amber → red as it grows. Tokens resuming
-restores the gauge on the next frame; while a row is stalled it drops its own `ttft`/`prefill`/`cache` text so
-the clock has room.
+restores the gauge on the next frame. A row also keeps its `ttft`/`prefill`/`cache` text while a clock is
+up: the clock widens its own row, and the other rows pay with a wider gap in front of their stats. The
+panel holds the layout it has already drawn, too: while a session is running columns only widen and
+stats only leave, so a worker arriving and going away does not shuffle the columns, and a stat that did
+not fit is not offered back a second later. The layout recalibrates on a terminal resize or after the
+panel has been completely idle for 30 s.
 
 ![omp-throughput stalled main and queued worker](https://raw.githubusercontent.com/StudentBlake/omp-throughput/main/docs/img/throughput-stalled.png)
 

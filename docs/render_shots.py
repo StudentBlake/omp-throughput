@@ -119,7 +119,7 @@ def fmt_duration(ms):
         return f"{round(ms)}ms"
     if ms < 60_000:
         return f"{ms / 1_000:.1f}s"
-    return f"{ms // 60_000}m{round(ms % 60_000 / 1_000):02d}s"
+    return f"{ms // 60_000}m{min(59, round(ms % 60_000 / 1_000)):02d}s"
 
 
 def fmt_compact(rate):
@@ -149,6 +149,40 @@ def text_of(segs):
     return "".join(t for t, _ in segs)
 
 
+MARK = ("\x00", DIM)
+
+
+def natural(segs):
+    """Width a row needs at its tightest: head, one space, tail. Mirrors rowWidth()."""
+    texts = [t for t, _ in segs]
+    if MARK[0] not in texts:
+        return len(text_of(segs))
+    i = texts.index(MARK[0])
+    head = len("".join(texts[:i]))
+    tail = len("".join(texts[i + 1:]).lstrip())
+    return head + (1 if tail else 0) + tail
+
+
+def head_of(segs):
+    """Width of everything a row draws before its stats tail. Mirrors headWidth()."""
+    texts = [t for t, _ in segs]
+    if MARK[0] not in texts:
+        return len(text_of(segs))
+    return len("".join(texts[: texts.index(MARK[0])]))
+
+
+def expand(segs, stats_col):
+    """Pad the head out to the shared stats column. Mirrors drawRow()."""
+    texts = [t for t, _ in segs]
+    if MARK[0] not in texts:
+        return segs
+    i = texts.index(MARK[0])
+    head, tail = segs[:i], segs[i + 1:]
+    tail[0] = (tail[0][0].lstrip(), tail[0][1])
+    gap = max(1, stats_col - len(text_of(head)))
+    return head + [(" " * gap, DIM)] + tail
+
+
 def fit_columns(label_need, model_need, build):
     """Size the text columns to content, then give room back until every row fits.
 
@@ -160,7 +194,7 @@ def fit_columns(label_need, model_need, build):
     WIDTH["model"] = min(MODEL_MAX, max(MODEL_MIN, model_need))
     WIDTH["timing"] = 3
     for _ in range(40):
-        if max(len(text_of(ln)) for ln in build()) <= COLS:
+        if max(natural(ln) for ln in build()) <= COLS:
             break
         if WIDTH["timing"] > 0:
             WIDTH["timing"] -= 1
@@ -279,15 +313,18 @@ def header_live(active, streaming, total_tps, total_tok, hist=None,
 
 def wrow(icon, icon_col, name, name_col, badg, badg_col, model, gauge_segs, tail, tok,
          timing=None):
-    """One session row: icon, name, badge, model, gauge or phase label, rate/clock, timing."""
-    segs = [(icon, icon_col), (" ", DIM), (pad(name, WIDTH["label"]), name_col), ("  ", DIM)]
-    segs += [(pad(badg, BADGEW), badg_col)] if badg else [(" " * BADGEW, DIM)]
-    segs += [("  ", DIM), (pad(model, WIDTH["model"]), DIM), ("  ", DIM)]
-    segs += list(gauge_segs or []) + ([(" ", DIM)] if gauge_segs else [])
-    segs += tail
-    segs += timing_segs(*(timing or (None, None, None)))
-    segs += [(" · ", DIM), (f"{fmt_tokens(tok)} ", DIM), ("tok", DIM)]
-    return row(segs)
+    """One session row: head on the left, then the stats and token total one space behind it.
+
+    Every row shares the stats column the panel latched to, so a gauge, a clock and a resting rate all
+    put the stats at the same place without pinning them to the terminal edge. Mirrors drawRow().
+    """
+    head = [(icon, icon_col), (" ", DIM), (pad(name, WIDTH["label"]), name_col), ("  ", DIM)]
+    head += [(pad(badg, BADGEW), badg_col)] if badg else [(" " * BADGEW, DIM)]
+    head += [("  ", DIM), (pad(model, WIDTH["model"]), DIM), ("  ", DIM)]
+    head += list(gauge_segs or []) + ([(" ", DIM)] if gauge_segs else []) + list(tail)
+    stats = timing_segs(*(timing or (None, None, None)))
+    stats += [(" · ", DIM), (f"{fmt_tokens(tok)} ", DIM), ("tok", DIM)]
+    return row(head + [MARK] + stats)
 
 
 def streaming(icon, name, badge_name, model, tps, tok, scale, badge_col=DIM, timing=None,
@@ -296,19 +333,19 @@ def streaming(icon, name, badge_name, model, tps, tok, scale, badge_col=DIM, tim
                 [(f"{fmt_rate(tps)} tps", speed_col(tps))], tok, timing)
 
 
-def stalled(name, badge_name, model, gap_ms, steady_tps, tok, badge_col=DIM, name_col=ACCENT):
-    """A stalled row spends its width on the clock, so it carries no timing text."""
+def stalled(name, badge_name, model, gap_ms, steady_tps, tok, badge_col=DIM, name_col=ACCENT,
+            timing=None):
+    """A stalled row keeps its stats: the clock only widens its own head."""
     tail = [("stall ", DIM), (fmt_duration(gap_ms), latency_col(gap_ms))]
     if steady_tps > 0:
         tail += [(" · ", DIM), (f"{fmt_rate(steady_tps)} tps", speed_col(steady_tps))]
-    return wrow("⠹", WARN, name, name_col, badge_name, badge_col, model, gauge(0, 1),
-                tail, tok, None)
+    return wrow("⠹", WARN, name, name_col, badge_name, badge_col, model, gauge(0, 1), tail, tok, timing)
 
 
-def waiting(name, badge_name, model, wait_ms, tok, badge_col=DIM, timing=None, name_col=ACCENT):
+def waiting(name, badge_name, model, wait_ms, tok, badge_col=DIM, name_col=ACCENT, timing=None):
+    """A waiting row keeps its stats for the same reason."""
     tail = [("wait ", DIM), (fmt_duration(wait_ms), latency_col(wait_ms))]
-    return wrow("⠹", ACCENT, name, name_col, badge_name, badge_col, model, gauge(0, 1),
-                tail, tok, timing)
+    return wrow("⠹", ACCENT, name, name_col, badge_name, badge_col, model, gauge(0, 1), tail, tok, timing)
 
 
 def resting(icon, icon_col, label, name, badge_name, model, rate, tok, badge_col=DIM, timing=None):
@@ -360,7 +397,9 @@ def _draw_cell(d, x, y, ch_, col):
 def render(name, lines):
     """Draw one panel, clipping rows to the width the live panel would use."""
     drawn = []
-    for ln in lines:
+    # The header has no stats tail, so the shared column comes from the session rows only.
+    stats_col = max((head_of(ln) for ln in lines if any(t == MARK[0] for t, _ in ln)), default=0)
+    for ln in (expand(ln, stats_col) for ln in lines):
         chars = [(c, col) for text, col in ln for c in text]
         if len(chars) > COLS:            # clipLine: the tail is clipped, never wrapped
             chars = chars[: COLS - 1] + [("…", DIM)]
@@ -425,7 +464,7 @@ def shot_stalled():
     return [
         header_live(active=3, streaming=2, total_tps=24, total_tok="1.4k", hist=HIST_MAIN,
                     ttft_ms=TTFT, prefill_tps=PREFILL),
-        stalled("main", None, MODEL, 6_200, 58, 1_020),
+        stalled("main", None, MODEL, 6_200, 58, 1_020, timing=(TTFT, PREFILL, CACHE)),
         waiting("ProbeCache", "scout", MODEL, 47_300, 0, ACCENT, timing=(2_650, 1_420, 55)),
         streaming("⠙", "LinkAudit", "task", MODEL, 24, 380, GAUGE_FLOOR, DIM, (3_400, 640, 12)),
     ]

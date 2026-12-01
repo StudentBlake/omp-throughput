@@ -78,6 +78,10 @@ const LABEL_MAX = 24;
 const MODEL_MIN = 14;
 const MODEL_MAX = 32;
 const TIMING_MIN_COLS = 108;
+/** The row timing group at full width: `ttft`, `prefill` and `cache`. */
+const FULL_TIMING_LEVEL = 3;
+/** A fully idle panel for this many frames (30 s) recalibrates the latched layout. */
+const LAYOUT_IDLE_RESET_FRAMES = 150;
 const TRACK = "·";
 const BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 const PARTIAL_BLOCKS = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
@@ -152,7 +156,7 @@ function formatTokens(tokens: number): string {
 function formatDuration(ms: number): string {
 	if (ms < 1_000) return `${Math.round(ms)}ms`;
 	if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
-	return `${Math.floor(ms / 60_000)}m${String(Math.round((ms % 60_000) / 1_000)).padStart(2, "0")}s`;
+	return `${Math.floor(ms / 60_000)}m${String(Math.min(59, Math.round((ms % 60_000) / 1_000))).padStart(2, "0")}s`;
 }
 
 function formatCompactRate(rate: number): string {
@@ -206,25 +210,67 @@ function clipLine(line: string, cols: number): string {
 	return `${out}…${RESET}`;
 }
 
+/** Divides a row into its left-aligned head and the stats tail that follows it. */
+const TAIL_MARK = "\u0000";
+
+/** Width of everything a row draws before its stats tail. */
+function headWidth(line: string): number {
+	const mark = line.indexOf(TAIL_MARK);
+	return mark === -1 ? visibleLength(line) : visibleLength(line.slice(0, mark));
+}
+
+/** Width the row needs: its head (at least `minHead`), one space, the tail. */
+function rowWidth(line: string, minHead = 0): number {
+	const mark = line.indexOf(TAIL_MARK);
+	if (mark === -1) return visibleLength(line);
+	const tail = line.slice(mark + 1).replace(/^\s+/, "");
+	const head = Math.max(minHead, visibleLength(line.slice(0, mark)));
+	return head + (tail === "" ? 0 : 1 + visibleLength(tail));
+}
+
+/**
+ * The row as drawn: the head padded out to the stats column, then the timing stats and token total.
+ * The column sits right behind the widest activity text rather than at the terminal edge, so the stats
+ * read as part of the row, and it is shared by every row and latched, so a rising wait or stall clock
+ * moves nothing.
+ */
+function drawRow(line: string, statsColumn: number): string {
+	const mark = line.indexOf(TAIL_MARK);
+	if (mark === -1) return line;
+	const head = line.slice(0, mark);
+	const tail = line.slice(mark + 1).replace(/^\s+/, "");
+	if (tail === "") return head;
+	return `${head}${" ".repeat(Math.max(1, statsColumn - visibleLength(head)))}${tail}`;
+}
+
 interface HeaderGroup {
 	readonly text: string;
 	/** Leaves the header first when it overflows, largest value first; `0` never leaves. */
 	readonly dropRank: number;
 }
 
+interface HeaderFit {
+	readonly texts: string[];
+	/** The lowest `dropRank` the frame had to give up, or `Infinity` when nothing left the header. */
+	readonly floor: number;
+}
+
 // The header is trimmed, never wrapped. Groups leave from the least informative to the most, so the
-// timing group is the last thing standing and the line always stays on one row.
-function fitHeader(cols: number, groups: readonly HeaderGroup[]): string[] {
+// timing group is the last thing standing and the line always stays on one row. `floor` is what the
+// caller latches, so a group that left the header for one frame does not come back the next.
+function fitHeader(cols: number, groups: readonly HeaderGroup[]): HeaderFit {
 	const kept = [...groups];
+	let floor = Number.POSITIVE_INFINITY;
 	for (;;) {
 		const texts = kept.map((group) => group.text);
-		if (kept.length === 0 || visibleLength(texts.join(" ")) <= cols) return texts;
+		if (kept.length === 0 || visibleLength(texts.join(" ")) <= cols) return { texts, floor };
 		let cheapest = -1;
 		for (let i = 0; i < kept.length; i++) {
 			const dropRank = kept[i].dropRank;
 			if (dropRank > 0 && (cheapest === -1 || dropRank > kept[cheapest].dropRank)) cheapest = i;
 		}
-		if (cheapest === -1) return texts;
+		if (cheapest === -1) return { texts, floor };
+		floor = kept[cheapest].dropRank;
 		kept.splice(cheapest, 1);
 	}
 }
@@ -495,6 +541,26 @@ export default function throughput(pi: ExtensionAPI): void {
 	let prefillSum = 0;
 	let cachedCols = -1;
 	let cachedShowTiming = false;
+	// Layout latch. Columns and trimmed groups are recomputed from live content every frame, and that
+	// content changes shape as workers arrive, complete and get pruned, so the same panel would widen a
+	// column, drop a stat, then hand both back a second later. A running session therefore only ever
+	// widens its columns and only ever loses groups; the layout recalibrates on a terminal resize or once
+	// the panel has been completely idle for LAYOUT_IDLE_RESET_FRAMES.
+	let latchedLabelWidth = 0;
+	let latchedModelWidth = 0;
+	let latchedHeadWidth = 0;
+	let latchedTimingLevel = FULL_TIMING_LEVEL;
+	let latchedHeaderFloor = Number.POSITIVE_INFINITY;
+	let idleFrames = 0;
+
+	function resetLayout(): void {
+		latchedLabelWidth = 0;
+		latchedModelWidth = 0;
+		latchedHeadWidth = 0;
+		latchedTimingLevel = FULL_TIMING_LEVEL;
+		latchedHeaderFloor = Number.POSITIVE_INFINITY;
+		idleFrames = 0;
+	}
 
 	function recordMainSample(tps: number, ttftMs: number, prefillTps: number): void {
 		mainSpark.push(tps);
@@ -600,9 +666,9 @@ export default function throughput(pi: ExtensionAPI): void {
 		const pending = pendingInfo(main, timestamp);
 		const stalled = pending === undefined ? stallInfo(main, timestamp) : undefined;
 		const clock = pending ?? stalled;
-		// A stalled row spends its width on the clock: keeping the previous turn's timings alongside it
-		// pushes the line past the terminal, and the clock is the number that matters while stalled.
-		const timing = timingSegment(theme, main, showTiming && stalled === undefined, dimSeparator, timingLevel);
+		// The stats stay on the row while a clock is up: the clock only widens its own head, and the fit
+		// ladder gives up a timing group only when the row runs out of room.
+		const timing = timingSegment(theme, main, showTiming, dimSeparator, timingLevel);
 
 		if (main.phase === "streaming" || clock !== undefined) {
 			const tps = clock === undefined ? currentRate(main, timestamp) : 0;
@@ -615,17 +681,17 @@ export default function throughput(pi: ExtensionAPI): void {
 						? stallSegment(theme, stalled, main.steadyTps, dimSeparator)
 						: speedColor(theme, tps, `${formatRate(tps)} tps`);
 			const tokens = formatTokens(pending ? main.totalTokens : main.messageTokens);
-			return `${icon} ${theme.fg("accent", label)}  ${badge}  ${model}  ${gauge} ${rate}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
+			return `${icon} ${theme.fg("accent", label)}  ${badge}  ${model}  ${gauge} ${rate}${TAIL_MARK}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
 		}
 
 		if (main.phase === "tool") {
 			const tool = truncate(main.toolName ?? "tool", 18);
 			const tokens = formatTokens(main.totalTokens);
-			return `${theme.fg("warning", "◇")} ${theme.fg("accent", label)}  ${badge}  ${model}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(mainStats.last)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
+			return `${theme.fg("warning", "◇")} ${theme.fg("accent", label)}  ${badge}  ${model}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(mainStats.last)} tps`)}${TAIL_MARK}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
 		}
 
 		const tokens = formatTokens(main.totalTokens);
-		return `${theme.fg("dim", "·")} ${theme.fg("dim", label)}  ${badge}  ${model}  ${theme.fg("dim", `idle ${dimSeparator} last ${formatRate(mainStats.last)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
+		return `${theme.fg("dim", "·")} ${theme.fg("dim", label)}  ${badge}  ${model}  ${theme.fg("dim", `idle ${dimSeparator} last ${formatRate(mainStats.last)} tps`)}${TAIL_MARK}${timing} ${dimSeparator} ${theme.fg("dim", `${tokens} tok`)}`;
 	}
 
 	function workerRow(
@@ -646,7 +712,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		const pending = pendingInfo(worker, timestamp);
 		const stalled = pending === undefined ? stallInfo(worker, timestamp) : undefined;
 		const clock = pending ?? stalled;
-		const timing = timingSegment(theme, worker, showTiming && stalled === undefined, dimSeparator, timingLevel);
+		const timing = timingSegment(theme, worker, showTiming, dimSeparator, timingLevel);
 
 		if (worker.phase === "streaming" || (clock !== undefined && worker.phase === "waiting")) {
 			const tps = clock === undefined ? currentRate(worker, timestamp) : 0;
@@ -658,19 +724,19 @@ export default function throughput(pi: ExtensionAPI): void {
 					: stalled !== undefined
 						? stallSegment(theme, stalled, worker.steadyTps, dimSeparator)
 						: speedColor(theme, tps, `${formatRate(tps)} tps`);
-			return `${icon} ${theme.fg("accent", label)}  ${badge}  ${theme.fg("dim", model)}  ${gauge} ${rate}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
+			return `${icon} ${theme.fg("accent", label)}  ${badge}  ${theme.fg("dim", model)}  ${gauge} ${rate}${TAIL_MARK}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 		}
 
 		if (worker.phase === "tool") {
 			const tool = truncate(worker.toolName ?? "tool", 18);
-			return `${theme.fg("warning", "◇")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(worker.tps)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
+			return `${theme.fg("warning", "◇")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("warning", tool)} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(worker.tps)} tps`)}${TAIL_MARK}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 		}
 
 		if (worker.phase === "complete") {
-			return `${theme.fg("success", "✓")} ${theme.fg("dim", label)}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `done ${dimSeparator} ${formatRate(worker.tps)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
+			return `${theme.fg("success", "✓")} ${theme.fg("dim", label)}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `done ${dimSeparator} ${formatRate(worker.tps)} tps`)}${TAIL_MARK}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 		}
 
-		return `${theme.fg("dim", "·")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `waiting ${dimSeparator} last ${formatRate(worker.tps)} tps`)}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
+		return `${theme.fg("dim", "·")} ${label}  ${badge}  ${theme.fg("dim", model)}  ${theme.fg("dim", `waiting ${dimSeparator} last ${formatRate(worker.tps)} tps`)}${TAIL_MARK}${timing} ${dimSeparator} ${theme.fg("dim", `${totalTokens} tok`)}`;
 	}
 
 	function renderPanel(ctx: ExtensionContext): void {
@@ -716,28 +782,38 @@ export default function throughput(pi: ExtensionAPI): void {
 		if (cols !== cachedCols) {
 			cachedCols = cols;
 			cachedShowTiming = Math.max(60, cols) >= TIMING_MIN_COLS;
+			resetLayout();
 		}
+		// Nothing running at all for a while: let the next burst start from a freshly measured layout.
+		idleFrames = activeCount === 0 && workers.length === 0 ? idleFrames + 1 : 0;
+		if (idleFrames >= LAYOUT_IDLE_RESET_FRAMES) resetLayout();
 		const showTiming = cachedShowTiming;
 		const shownWorkers = workers.slice(0, MAX_WORKER_ROWS);
 		const rows = [main, ...shownWorkers];
 		// The main row always prints `main`, so its session name must not widen the column.
 		const labelNeed = Math.max("main".length, ...shownWorkers.map((worker) => worker.label.length));
 		const modelNeed = Math.max(...rows.map((row) => `${row.model}:${row.thinkingLevel}`.length));
-		const labelIdeal = columnWidth(labelNeed, LABEL_MIN, LABEL_MAX);
+		// Never narrower than the widest this session already drew: a worker appearing and disappearing
+		// must not slide the model column, and everything after it, sideways.
+		const labelIdeal = Math.max(latchedLabelWidth, columnWidth(labelNeed, LABEL_MIN, LABEL_MAX));
+		const modelIdeal = Math.max(latchedModelWidth, columnWidth(modelNeed, MODEL_MIN, MODEL_MAX));
 		let labelWidth = labelIdeal;
-		let modelWidth = columnWidth(modelNeed, MODEL_MIN, MODEL_MAX);
+		let modelWidth = modelIdeal;
 		let rowLines: string[] = [];
 		// Fit ladder: drop timing groups (cache, then prefill, then ttft), then hand back name padding,
 		// then narrow the model column, then the name column. A four-letter `main` never reserves a column
-		// that the model string is then truncated for, and the token total is never clipped.
-		let timingLevel = 3;
+		// that the model string is then truncated for, and the token total is never clipped. A group given
+		// up is given up for the session: re-deriving the level every frame is what made the stats flicker
+		// in and out while the model hiccuped.
+		let timingLevel = latchedTimingLevel;
 		for (;;) {
 			rowLines = rows.map((row) =>
 				row.role === "main"
 					? mainRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming, timingLevel)
 					: workerRow(theme, row, labelWidth, modelWidth, scale, timestamp, showTiming, timingLevel),
 			);
-			if (Math.max(...rowLines.map(visibleLength)) <= cols) break;
+			const maxHead = Math.max(latchedHeadWidth, ...rowLines.map(headWidth));
+			if (Math.max(...rowLines.map((line) => rowWidth(line, maxHead))) <= cols) break;
 			if (timingLevel > 0) {
 				timingLevel--;
 			} else if (labelWidth > labelIdeal) {
@@ -750,6 +826,9 @@ export default function throughput(pi: ExtensionAPI): void {
 				break;
 			}
 		}
+		latchedLabelWidth = labelIdeal;
+		latchedModelWidth = modelIdeal;
+		latchedTimingLevel = timingLevel;
 		const dot = theme.fg("dim", "·");
 		const groups: HeaderGroup[] = [{ text: theme.fg("accent", "Throughput"), dropRank: 0 }];
 		if (mainCount > 0) {
@@ -786,9 +865,21 @@ export default function throughput(pi: ExtensionAPI): void {
 			},
 			{ text: `${dot} ${theme.fg("dim", `${formatTokens(aggregateTokens)} tok`)}`, dropRank: 50 },
 		);
-		const header = fitHeader(cols, groups).join(" ");
-
-		const lines = [header, ...rowLines].map((line) => clipLine(line, cols));
+		// A group the header has already given up stays gone while the session is running.
+		const headerFit = fitHeader(
+			cols,
+			groups.filter((group) => group.dropRank < latchedHeaderFloor),
+		);
+		latchedHeaderFloor = Math.min(latchedHeaderFloor, headerFit.floor);
+		// Stats line up one space behind the widest head the panel has drawn this run, so they stay near
+		// the activity text instead of being pinned to the terminal edge, and a growing clock cannot
+		// drag them sideways.
+		const statsColumn = Math.max(latchedHeadWidth, ...rowLines.map(headWidth));
+		latchedHeadWidth = statsColumn;
+		const lines = [
+			headerFit.texts.join(" "),
+			...rowLines.map((line) => drawRow(line, statsColumn)),
+		].map((line) => clipLine(line, cols));
 		if (workers.length > shownWorkers.length) {
 			lines.push(theme.fg("dim", `  … ${workers.length - shownWorkers.length} more workers`));
 		}
