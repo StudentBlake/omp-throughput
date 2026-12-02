@@ -81,6 +81,11 @@ FAST_CACHE_PCT, MEDIUM_CACHE_PCT = 80, 40
 TIMING_MIN_COLS = 108
 LABEL_MIN, LABEL_MAX, MODEL_MIN, MODEL_MAX = 8, 24, 14, 32
 GAUGE_W, BADGEW, GAUGE_FLOOR = 9, 8, 40
+# Stat fields start at the width the shot's values need and only widen, up to these ceilings, exactly
+# like the panel's latch: the first build of a shot measures, the drawn build pads.
+FIELD_MAX = {"ttft": 6, "prefill": 8, "cache": 4, "tokens": 5}
+FIELDS = dict.fromkeys(FIELD_MAX, 0)
+NEED = dict.fromkeys(FIELD_MAX, 0)
 COLS = max(20, TERMINAL_COLS - 1)   # the widget is drawn one column in
 SHOW_TIMING = max(60, COLS) >= TIMING_MIN_COLS
 WIDTH = {"label": LABEL_MIN, "model": MODEL_MIN, "timing": 3}
@@ -140,6 +145,12 @@ def pad(value, width):
     return truncate(value, width).ljust(width)
 
 
+def field(value, key):
+    """A value in a field: padding after it, so its label stays attached and only trailing space moves."""
+    NEED[key] = min(FIELD_MAX[key], max(NEED[key], len(value)))
+    return value.ljust(max(1, FIELDS[key]))
+
+
 def row(segs):
     """A line is a list of (text, color) segments."""
     return segs
@@ -152,35 +163,38 @@ def text_of(segs):
 MARK = ("\x00", DIM)
 
 
-def natural(segs):
-    """Width a row needs at its tightest: head, one space, tail. Mirrors rowWidth()."""
-    texts = [t for t, _ in segs]
-    if MARK[0] not in texts:
-        return len(text_of(segs))
-    i = texts.index(MARK[0])
-    head = len("".join(texts[:i]))
-    tail = len("".join(texts[i + 1:]).lstrip())
-    return head + (1 if tail else 0) + tail
-
-
-def head_of(segs):
-    """Width of everything a row draws before its stats tail. Mirrors headWidth()."""
+def static_of(segs):
+    """Width of the stats block a row draws before its activity text. Mirrors staticWidth()."""
     texts = [t for t, _ in segs]
     if MARK[0] not in texts:
         return len(text_of(segs))
     return len("".join(texts[: texts.index(MARK[0])]))
 
 
-def expand(segs, stats_col):
-    """Pad the head out to the shared stats column. Mirrors drawRow()."""
+def natural(segs, activity_col):
+    """Width a row needs: its stats block (at least the shared column), two spaces, the activity.
+
+    Mirrors rowWidth().
+    """
+    texts = [t for t, _ in segs]
+    if MARK[0] not in texts:
+        return len(text_of(segs))
+    i = texts.index(MARK[0])
+    left = max(activity_col, len("".join(texts[:i])))
+    right = len("".join(texts[i + 1:]).lstrip())
+    return left + (2 if right else 0) + right
+
+
+def expand(segs, activity_col):
+    """Pad the stats block out to the shared activity column. Mirrors drawRow()."""
     texts = [t for t, _ in segs]
     if MARK[0] not in texts:
         return segs
     i = texts.index(MARK[0])
-    head, tail = segs[:i], segs[i + 1:]
-    tail[0] = (tail[0][0].lstrip(), tail[0][1])
-    gap = max(1, stats_col - len(text_of(head)))
-    return head + [(" " * gap, DIM)] + tail
+    stats, activity = segs[:i], segs[i + 1:]
+    activity[0] = (activity[0][0].lstrip(), activity[0][1])
+    gap = max(2, activity_col - len(text_of(stats)))
+    return stats + [(" " * gap, DIM)] + activity
 
 
 def fit_columns(label_need, model_need, build):
@@ -189,12 +203,18 @@ def fit_columns(label_need, model_need, build):
     Same ladder as renderPanel(): give up timing groups (cache, then prefill, then ttft), then name
     padding, then the model column, then the name column.
     """
+    global FIELDS, NEED
     ideal = min(LABEL_MAX, max(LABEL_MIN, label_need))
     WIDTH["label"] = ideal
     WIDTH["model"] = min(MODEL_MAX, max(MODEL_MIN, model_need))
     WIDTH["timing"] = 3
+    NEED = dict.fromkeys(FIELD_MAX, 0)
+    build()               # measure pass: values print at their natural width and record what they need
+    FIELDS = dict(NEED)
     for _ in range(40):
-        if max(natural(ln) for ln in build()) <= COLS:
+        lines = build()
+        activity_col = max(static_of(ln) for ln in lines) + 2
+        if max(natural(ln, activity_col) for ln in lines) <= COLS:
             break
         if WIDTH["timing"] > 0:
             WIDTH["timing"] -= 1
@@ -224,6 +244,11 @@ def fit(groups):
 def dot():
     return [("· ", DIM)]
 
+def sep():
+    """Between two stat groups in a row: the header supplies its own leading space, a row does not."""
+    return [(" · ", DIM)]
+
+
 
 def gauge(value, scale):
     """▕███▋·····▏ : nine inner cells, eighths for the partial cell."""
@@ -252,16 +277,23 @@ def spark(values):
 
 
 def timing_segs(ttft_ms, prefill_tps, cache_pct=None):
-    """` · ttft 1.4s · prefill 3.1k tps · cache 97%`, gated by the level fit_columns() settled on."""
+    """`ttft 1.4s · prefill 3.1k tps · cache 97%`, gated by the level fit_columns() settled on."""
     level = WIDTH["timing"]
-    segs = []
+    groups = []
     if ttft_ms and level >= 1:
-        segs += [(" · ", DIM), ("ttft ", DIM), (fmt_duration(ttft_ms), latency_col(ttft_ms))]
+        groups.append([("ttft ", DIM),
+                       (field(fmt_duration(ttft_ms), "ttft"), latency_col(ttft_ms))])
     if prefill_tps and level >= 2:
-        segs += [(" · ", DIM), ("prefill ", DIM),
-                 (f"{fmt_compact(prefill_tps)} tps", prefill_col(prefill_tps))]
+        groups.append([("prefill ", DIM),
+                       (field(f"{fmt_compact(prefill_tps)} tps", "prefill"), prefill_col(prefill_tps))])
     if cache_pct and level >= 3:
-        segs += [(" · ", DIM), ("cache ", DIM), (f"{max(1, round(cache_pct))}%", cache_col(cache_pct))]
+        groups.append([("cache ", DIM),
+                       (field(f"{max(1, round(cache_pct))}%", "cache"), cache_col(cache_pct))])
+    segs = []
+    for i, group in enumerate(groups):
+        if i:
+            segs += sep()
+        segs += group
     return segs
 
 
@@ -280,8 +312,8 @@ def header_idle():
         [("Throughput", ACCENT)],
         dot() + [("0 active", TEXT)],
         dot() + [("0 streaming", TEXT)],
-        dot() + [("0.0 ", ERR), ("tps total", DIM)],
         dot() + [("0 ", DIM), ("tok", DIM)],
+        dot() + [("0.0 ", ERR), ("tps total", DIM)],
     ])
 
 
@@ -306,25 +338,26 @@ def header_live(active, streaming, total_tps, total_tok, hist=None,
                          (fmt_compact(prefill_tps), prefill_col(prefill_tps))], 20)
     add(dot() + [(f"{active} active", TEXT)], 60)
     add(dot() + [(f"{streaming} streaming", TEXT)], 70)
+    add(dot() + [(f"{fmt_tokens(total_tok)} ", DIM), ("tok", DIM)], 50)
     add(dot() + [(f"{fmt_rate(total_tps)} ", speed_col(total_tps)), ("tps total", DIM)], 80)
-    add(dot() + [(f"{total_tok} ", DIM), ("tok", DIM)], 50)
     return header(fit(built))
 
 
 def wrow(icon, icon_col, name, name_col, badg, badg_col, model, gauge_segs, tail, tok,
          timing=None):
-    """One session row: head on the left, then the stats and token total one space behind it.
+    """One session row: identity and stats on the left, then the activity text at the end.
 
-    Every row shares the stats column the panel latched to, so a gauge, a clock and a resting rate all
-    put the stats at the same place without pinning them to the terminal edge. Mirrors drawRow().
+    Every row shares the activity column the panel measured, so the timing stats and token total hold
+    their place while a gauge, a clock or a tool name grows to the right. Mirrors drawRow().
     """
-    head = [(icon, icon_col), (" ", DIM), (pad(name, WIDTH["label"]), name_col), ("  ", DIM)]
-    head += [(pad(badg, BADGEW), badg_col)] if badg else [(" " * BADGEW, DIM)]
-    head += [("  ", DIM), (pad(model, WIDTH["model"]), DIM), ("  ", DIM)]
-    head += list(gauge_segs or []) + ([(" ", DIM)] if gauge_segs else []) + list(tail)
+    left = [(icon, icon_col), (" ", DIM), (pad(name, WIDTH["label"]), name_col), ("  ", DIM)]
+    left += [(pad(badg, BADGEW), badg_col)] if badg else [(" " * BADGEW, DIM)]
+    left += [("  ", DIM), (pad(model, WIDTH["model"]), DIM), ("  ", DIM)]
     stats = timing_segs(*(timing or (None, None, None)))
-    stats += [(" · ", DIM), (f"{fmt_tokens(tok)} ", DIM), ("tok", DIM)]
-    return row(head + [MARK] + stats)
+    tokens = [(f"{field(fmt_tokens(tok), 'tokens')} tok", DIM)]
+    stats += sep() + tokens if stats else tokens
+    activity = list(gauge_segs or []) + ([(" ", DIM)] if gauge_segs else []) + list(tail)
+    return row(left + stats + [MARK] + activity)
 
 
 def streaming(icon, name, badge_name, model, tps, tok, scale, badge_col=DIM, timing=None,
@@ -360,6 +393,10 @@ MODEL = "zai/glm-5.2:max"
 
 _ASC, _DESC = font.getmetrics()
 _EM_H = _ASC + _DESC
+# A terminal block fills its cell, but the em box here is taller than the line advance, so gauges on
+# neighbouring rows would fuse into one slab. The block box is the line advance less a hair of gutter,
+# centred on the digits it sits beside.
+BLOCK_H = ch - 2 * PX
 
 
 def _draw_braille(d, x, y, code, col):
@@ -381,15 +418,15 @@ def _draw_cell(d, x, y, ch_, col):
     o = ord(ch_)
     if 0x2800 <= o <= 0x28FF:
         _draw_braille(d, x, y, o, col)
-    elif 0x2581 <= o <= 0x2588:          # lower blocks ▁..█
-        eighths = o - 0x2580             # 1..8
-        h = _EM_H * eighths / 8
-        d.rectangle([x, y + _EM_H - h, x + cw, y + _EM_H], fill=col)
-    elif 0x2589 <= o <= 0x258F:          # left blocks ▉..▏
-        eighths = 0x2590 - o             # 7..1
-        d.rectangle([x, y, x + cw * eighths / 8, y + _EM_H], fill=col)
-    elif o == 0x2595:                    # right one eighth block ▕
-        d.rectangle([x + cw * 7 / 8, y, x + cw, y + _EM_H], fill=col)
+        return
+    top = y + (_ASC - BLOCK_H) / 2
+    if 0x2581 <= o <= 0x2588:          # lower blocks ▁..█
+        h = BLOCK_H * (o - 0x2580) / 8
+        d.rectangle([x, top + BLOCK_H - h, x + cw, top + BLOCK_H], fill=col)
+    elif 0x2589 <= o <= 0x258F:        # left blocks ▉..▏
+        d.rectangle([x, top, x + cw * (0x2590 - o) / 8, top + BLOCK_H], fill=col)
+    elif o == 0x2595:                  # right one eighth block ▕
+        d.rectangle([x + cw * 7 / 8, top, x + cw, top + BLOCK_H], fill=col)
     else:
         d.text((x, y), ch_, font=font, fill=col)
 
@@ -397,9 +434,10 @@ def _draw_cell(d, x, y, ch_, col):
 def render(name, lines):
     """Draw one panel, clipping rows to the width the live panel would use."""
     drawn = []
-    # The header has no stats tail, so the shared column comes from the session rows only.
-    stats_col = max((head_of(ln) for ln in lines if any(t == MARK[0] for t, _ in ln)), default=0)
-    for ln in (expand(ln, stats_col) for ln in lines):
+    # The header has no activity text, so the shared column comes from the session rows only.
+    rows = [ln for ln in lines if any(t == MARK[0] for t, _ in ln)]
+    activity_col = max((static_of(ln) for ln in rows), default=0) + 2
+    for ln in (expand(ln, activity_col) for ln in lines):
         chars = [(c, col) for text, col in ln for c in text]
         if len(chars) > COLS:            # clipLine: the tail is clipped, never wrapped
             chars = chars[: COLS - 1] + [("…", DIM)]
@@ -450,7 +488,7 @@ def shot_main():
 
 def shot_subagents():
     return [
-        header_live(active=4, streaming=3, total_tps=149, total_tok="2.9k", hist=HIST_MAIN,
+        header_live(active=4, streaming=3, total_tps=149, total_tok=2_900, hist=HIST_MAIN,
                     ttft_ms=TTFT, prefill_tps=PREFILL),
         streaming("⠴", "main", None, MODEL, 76, 1_200, 76, timing=(TTFT, PREFILL, CACHE)),
         streaming("⠸", "IndexPools", "task", MODEL, 42, 780, 76, DIM, (1_240, 4_180, 88)),
@@ -462,7 +500,7 @@ def shot_subagents():
 
 def shot_stalled():
     return [
-        header_live(active=3, streaming=2, total_tps=24, total_tok="1.4k", hist=HIST_MAIN,
+        header_live(active=3, streaming=2, total_tps=24, total_tok=1_400, hist=HIST_MAIN,
                     ttft_ms=TTFT, prefill_tps=PREFILL),
         stalled("main", None, MODEL, 6_200, 58, 1_020, timing=(TTFT, PREFILL, CACHE)),
         waiting("ProbeCache", "scout", MODEL, 47_300, 0, ACCENT, timing=(2_650, 1_420, 55)),
@@ -472,7 +510,7 @@ def shot_stalled():
 
 def shot_pi():
     return [
-        header_live(active=1, streaming=1, total_tps=68, total_tok="1.1k",
+        header_live(active=1, streaming=1, total_tps=68, total_tok=1_100,
                     hist=[95, 60, 80, 72, 88, 65, 90, 70, 82, 68],
                     ttft_ms=TTFT, prefill_tps=PREFILL),
         streaming("⠙", "main", None, MODEL, 68, 1_100, 68, timing=(TTFT, PREFILL, CACHE)),
