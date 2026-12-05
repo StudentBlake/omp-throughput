@@ -104,17 +104,22 @@ Measured per response from the provider's own request timestamp:
 
 - **`ttft`**: request sent until the first delta that renders, text or a tool call. Thinking tokens do not
   end the window because they are nothing you can read yet.
-- **`prefill`**: prompt tokens (input + cache read + cache write) over the time until the model produced
-  *anything*, so a thinking model's reasoning time does not deflate the rate.
-- **`cache`**: `cacheRead` over that same prompt, the share the prefix cache served. A backend that reports
-  no caching shows nothing rather than a false `0%`.
+- **`prefill`**: the prompt tokens the model had to read (`input` plus `cache write`) over the time until
+  it produced *anything*, so a thinking model's reasoning time does not deflate the rate. Prefix cache
+  hits are key/value state the model loads instead of computes, so counting them as work inflates the
+  rate by the cache share, which is around 100x once a session is warm.
+- **`cache`**: `cacheRead` over that same prompt, the share the prefix cache served. A bust shows a red
+  `0%`, because that is the case the stat exists to catch. A backend that never reports cache fields
+  shows nothing instead, and keeps showing nothing until some response reports caching.
 
 `ttft` is a duration (`1.8s`), `prefill` carries the `tps` suffix like the decode rate (`3.1k tps`), and
-`cache` is a percentage. Every row keeps the values from its last response, and the header carries the
-session means of the two timing stats (`ttft μ`, `prefill μ`). `ttft` and the clocks update live while
-`prefill` and `cache` land when the response completes, because providers report prompt size and cache
-usage only on the finished message. The header keeps its means compact (`prefill μ 3.1k`) without the
-unit suffix because the header is the tightest line on the screen.
+`cache` is a percentage. Every row keeps the values from its last response. The header carries the
+session aggregate of the two timing stats: `ttft μ` is the mean of those windows, while `prefill μ` is
+all the tokens read over all the time spent reading them, because averaging per-response rates weighs a
+500 token prompt the same as a 50k one. Latency samples come from any response that produced a first
+token, including one that was cut short, while the decode `μ` and the sparkline only take responses that
+produced output. The header keeps its means compact (`prefill μ 3.1k`) without the unit suffix because
+the header is the tightest line on the screen.
 
 A tight terminal shows fewer of them: a row gives up `cache`, then `prefill`, then `ttft`, and only then
 does it narrow its name and model columns. Below 108 columns the rows carry no timing text at all and
@@ -129,7 +134,7 @@ terminal edge, never a stat.
             └─ sparkline of the last 12 completed responses             │          │             │          │
                          └─ TPS of the most recent completed response   │          │             │          │
                                   └─ mean TPS over completed responses  │          │             │          │
-                                         └─ mean time to first rendered token, then mean prefill speed       │
+                                         └─ mean time to first rendered token, then session prefill speed     │
                                                                         └─ sessions with a live request      │
                                                                                    └─ sessions currently producing tokens
                                                                                                  └─ tokens across all sessions

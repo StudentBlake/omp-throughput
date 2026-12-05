@@ -27,13 +27,17 @@ interface SessionThroughput {
 	requestStartedAt: number;
 	/** Last completed measurements. Kept across turns so the panel never blanks them. */
 	ttftMs: number;
+	/** Prompt tokens the model had to compute for the last response: `input + cacheWrite`, cache hits excluded. */
 	prefillTokens: number;
 	prefillTps: number;
-	/** Share of the prompt served from the prefix cache; 0 while the backend reports no caching. */
+	/** Share of the prompt served from the prefix cache, printed once the backend reports caching. */
 	cacheHitPct: number;
+	/** Sticky once any response carries cache fields: tells a bust from a backend without caching. */
+	cacheReported: boolean;
 	/** The same measurements for the turn in flight; these are what feed the session means. */
 	turnTtftMs: number;
-	turnPrefillTps: number;
+	turnPrefillTokens: number;
+	turnPrefillMs: number;
 	messageChars: number;
 	messageTokens: number;
 	totalTokens: number;
@@ -73,7 +77,7 @@ const FAST_CACHE_PCT = 80;
 const MEDIUM_CACHE_PCT = 40;
 /** A wait this long is two clocks disagreeing, and it still covers the longest clock the row can print. */
 const MAX_TTFT_MS = 60 * 60_000;
-/** Shortest TTFT window a prefill rate can be derived from; a cached prompt answers faster than it reads. */
+/** Shortest window a prefill rate can come from; under it the number measures scheduling, not reading. */
 const MIN_PREFILL_MS = 200;
 /** Above this a prefill rate means the provider's own timestamps disagree, since no backend reads that fast. */
 const MAX_PREFILL_TPS = 1_000_000;
@@ -398,17 +402,19 @@ function requestStartedAt(message: unknown): number {
 }
 
 // Two windows share the request start (`message.timestamp`) as their origin. `prefill` runs until the
-// model produces anything at all and is how fast the prompt was consumed. `ttft` runs until it produces
-// something the user can read, so a thinking model's reasoning time counts against `ttft` but not
-// against prefill speed. A response that never renders text (a bare tool call) falls back to its first
+// model produces anything at all and is how fast the prompt the cache could not serve was computed.
+// `ttft` runs until it produces something the user can read, so a thinking model's reasoning counts
+// against `ttft` but not prefill. A response that renders no text falls back to its first
 // token once it completes. All of it stays on the session until a later turn replaces it.
 function updateTiming(session: SessionThroughput, message: unknown, final: boolean): void {
 	if (session.requestStartedAt === 0) session.requestStartedAt = requestStartedAt(message);
 	const cache = promptCache(message);
 	if (cache.prompt > 0) {
-		session.prefillTokens = cache.prompt;
-		session.cacheHitPct =
-			cache.cached > 0 || cache.wrote > 0 ? (cache.cached / cache.prompt) * 100 : 0;
+		// A prefix-cache hit is key/value state the model loads instead of computes, so counting it as
+		// prefill work multiplied the rate by the cache share: ~90x on a warm session.
+		session.prefillTokens = cache.prompt - cache.cached;
+		session.cacheHitPct = (cache.cached / cache.prompt) * 100;
+		if (cache.cached > 0 || cache.wrote > 0) session.cacheReported = true;
 	}
 	if (session.requestStartedAt === 0) return;
 
@@ -416,7 +422,8 @@ function updateTiming(session: SessionThroughput, message: unknown, final: boole
 		const prefillMs = session.firstTokenAt - session.requestStartedAt;
 		const rate = prefillMs >= MIN_PREFILL_MS ? (session.prefillTokens * 1_000) / prefillMs : 0;
 		if (rate > 0 && rate <= MAX_PREFILL_TPS) {
-			session.turnPrefillTps = rate;
+			session.turnPrefillTokens = session.prefillTokens;
+			session.turnPrefillMs = prefillMs;
 			session.prefillTps = rate;
 		}
 	}
@@ -507,10 +514,7 @@ function measureStats(
 		),
 		cache: Math.max(
 			...rows.map((row) =>
-				printed(
-					`${Math.max(1, Math.round(row.cacheHitPct))}%`,
-					row.cacheHitPct > 0 && level >= 3,
-				),
+				printed(`${Math.round(row.cacheHitPct)}%`, row.cacheReported && level >= 3),
 			),
 		),
 		tokens: Math.max(...rows.map((row) => tokenCount(row, timestamp).length)),
@@ -541,8 +545,8 @@ function timingSegment(
 		const value = field(`${formatCompactRate(session.prefillTps)} tps`, widths.prefill);
 		parts.push(`${theme.fg("dim", "prefill")} ${prefillColor(theme, session.prefillTps, value)}`);
 	}
-	if (session.cacheHitPct > 0 && level >= 3) {
-		const percent = field(`${Math.max(1, Math.round(session.cacheHitPct))}%`, widths.cache);
+	if (session.cacheReported && level >= 3) {
+		const percent = field(`${Math.round(session.cacheHitPct)}%`, widths.cache);
 		parts.push(`${theme.fg("dim", "cache")} ${cacheColor(theme, session.cacheHitPct, percent)}`);
 	}
 	return parts.join(` ${separator} `);
@@ -614,8 +618,8 @@ export default function throughput(pi: ExtensionAPI): void {
 	const mainTiming = { ttft: 0, prefill: 0 };
 	let ttftCount = 0;
 	let ttftSum = 0;
-	let prefillCount = 0;
-	let prefillSum = 0;
+	let prefillTokensSum = 0;
+	let prefillMsSum = 0;
 	let cachedCols = -1;
 	let cachedShowTiming = false;
 	// Layout latch. Columns and trimmed groups are recomputed from live content every frame, and that
@@ -639,22 +643,31 @@ export default function throughput(pi: ExtensionAPI): void {
 		idleFrames = 0;
 	}
 
-	function recordMainSample(tps: number, ttftMs: number, prefillTps: number): void {
+	// The decode history only takes responses that produced output: a request that failed outright never
+	// streamed anything, and counting it would drag the TPS mean toward zero.
+	function recordDecodeSample(tps: number): void {
 		mainSpark.push(tps);
 		if (mainSpark.length > SPARK_LENGTH) mainSpark.shift();
 		mainCount++;
 		mainSum += tps;
 		mainStats.last = tps;
 		mainStats.mean = mainCount > 0 ? mainSum / mainCount : 0;
+	}
+
+	// Latency belongs to the request rather than its outcome, so a response that produced a first token
+	// and was then cut short still feeds the session aggregates.
+	function recordTimingSample(ttftMs: number, prefillTokens: number, prefillMs: number): void {
 		if (ttftMs > 0) {
 			ttftCount++;
 			ttftSum += ttftMs;
 			mainTiming.ttft = ttftSum / ttftCount;
 		}
-		if (prefillTps > 0) {
-			prefillCount++;
-			prefillSum += prefillTps;
-			mainTiming.prefill = prefillSum / prefillCount;
+		// Prompts differ by orders of magnitude turn to turn, so an unweighted mean of the rates is
+		// dominated by whichever response answered fastest. Sum the work and the window instead.
+		if (prefillTokens > 0 && prefillMs > 0) {
+			prefillTokensSum += prefillTokens;
+			prefillMsSum += prefillMs;
+			mainTiming.prefill = (prefillTokensSum * 1_000) / prefillMsSum;
 		}
 	}
 
@@ -701,8 +714,10 @@ export default function throughput(pi: ExtensionAPI): void {
 			prefillTokens: 0,
 			prefillTps: 0,
 			cacheHitPct: 0,
+			cacheReported: false,
 			turnTtftMs: 0,
-			turnPrefillTps: 0,
+			turnPrefillTokens: 0,
+			turnPrefillMs: 0,
 			messageChars: 0,
 			messageTokens: 0,
 			totalTokens: 0,
@@ -948,7 +963,7 @@ export default function throughput(pi: ExtensionAPI): void {
 				dropRank: 10,
 			});
 		}
-		if (showTiming && prefillCount > 0) {
+		if (showTiming && prefillMsSum > 0) {
 			groups.push({
 				text: `${dot} ${theme.fg("dim", "prefill μ")} ${prefillColor(theme, mainTiming.prefill, formatCompactRate(mainTiming.prefill))}`,
 				dropRank: 20,
@@ -1013,8 +1028,8 @@ export default function throughput(pi: ExtensionAPI): void {
 			mainStats.mean = 0;
 			ttftCount = 0;
 			ttftSum = 0;
-			prefillCount = 0;
-			prefillSum = 0;
+			prefillTokensSum = 0;
+			prefillMsSum = 0;
 			mainTiming.ttft = 0;
 			mainTiming.prefill = 0;
 			startUi(ctx);
@@ -1057,8 +1072,8 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.steadyTps = 0;
 		current.requestStartedAt = requestStartedAt(event.message);
 		current.prefillTokens = 0;
-		current.turnTtftMs = 0;
-		current.turnPrefillTps = 0;
+		current.turnPrefillTokens = 0;
+		current.turnPrefillMs = 0;
 		current.messageChars = 0;
 		current.messageTokens = 0;
 		current.tps = 0;
@@ -1083,7 +1098,15 @@ export default function throughput(pi: ExtensionAPI): void {
 			current.updatedAt = timestamp;
 			updateTiming(current, event.message, false);
 		}
-		if (delta.type !== "text_delta" && delta.type !== "thinking_delta") return;
+		// Tool-call arguments are output tokens too: skipping them made a tool call stream estimate nothing
+		// until the provider reported usage on the finished message.
+		if (
+			delta.type !== "text_delta" &&
+			delta.type !== "thinking_delta" &&
+			delta.type !== "toolcall_delta"
+		) {
+			return;
+		}
 		if (!delta.delta) return;
 		current.messageChars += delta.delta.length;
 		current.messageTokens = outputTokens(event.message) ?? estimateTokens(current.messageChars);
@@ -1108,8 +1131,9 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.updatedAt = timestamp;
 		updateTiming(current, event.message, true);
 
-		if (current.role === "main" && current.tps > 0) {
-			recordMainSample(current.tps, current.turnTtftMs, current.turnPrefillTps);
+		if (current.role === "main") {
+			if (current.tps > 0) recordDecodeSample(current.tps);
+			recordTimingSample(current.turnTtftMs, current.turnPrefillTokens, current.turnPrefillMs);
 		}
 		clearPending(current);
 	});
