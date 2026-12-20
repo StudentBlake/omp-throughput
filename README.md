@@ -51,17 +51,18 @@ and latency:
   └─ worker name (the task name)
                  └─ agent-type badge (scout / task / design / review / libr / sonic)
                            └─ model + thinking level
-                                            └─ time to the first thing rendered, last response
+                                 └─ time to the first token of any kind, last response
                                                          └─ prompt tokens per second before the first token
                                                                             └─ share of the prompt served from the prefix cache
                                                                                         └─ tokens for this message or the session
-                                                                                                  └─ live TPS gauge, filled against the fastest row
-                                                                                                              └─ TPS right now, or a clock: wait / prefill / stall
+                                                                                                  └─ live decode TPS gauge, filled against the fastest row
+                                                                                                              └─ decode TPS right now, or a clock: wait / prefill / stall
 ```
 
 The name and model columns take exactly the width their widest entry needs (name 8 to 24 columns,
-model 14 to 32), so nothing is truncated while there is room. Each stat sits in a field that starts at
-the width its own values need and only widens, up to the widest its format can print (`59m60s`,
+model 14 to 32), so short entries are not truncated while there is room. Long model names are truncated
+before the effort suffix, which stays intact. Each stat sits in a field that starts at the width its own
+values need and only widens, up to the widest its format can print (`60m00s`,
 `1.0m tps`, `100%`, `1.0m tok`): a response that answers in `980ms` widens `ttft` once for the rest of
 the session, and a number gaining a digit moves the activity text behind it, never a stat that was
 already legible. Nothing pads a field while a session is idle, so a row that has measured nothing reads
@@ -100,26 +101,30 @@ for 30 s.
 
 ### Latency stats
 
-Measured per response from the provider's own request timestamp:
+Measured per response from omp's native request timing fields, with wall-clock fallback:
 
-- **`ttft`**: request sent until the first delta that renders, text or a tool call. Thinking tokens do not
-  end the window because they are nothing you can read yet.
+- **`ttft`**: request sent until the first token of any kind, including thinking. Omp records this as its
+  native `ttft` value when available.
 - **`prefill`**: the prompt tokens the model had to read (`input` plus `cache write`) over the time until
   it produced *anything*, so a thinking model's reasoning time does not deflate the rate. Prefix cache
   hits are key/value state the model loads instead of computes, so counting them as work inflates the
   rate by the cache share, which is around 100x once a session is warm.
-- **`cache`**: `cacheRead` over that same prompt, the share the prefix cache served. A bust shows a red
-  `0%`, because that is the case the stat exists to catch. A backend that never reports cache fields
-  shows nothing instead, and keeps showing nothing until some response reports caching.
+- **`cache`**: `cacheRead` over `input + cacheRead`, matching omp's cache rate. A bust shows a red `0%`,
+  because that is the case the stat exists to catch. A backend that never reports cache fields shows
+  nothing instead, and keeps showing nothing until some response reports caching.
 
 `ttft` is a duration (`1.8s`), `prefill` carries the `tps` suffix like the decode rate (`3.1k tps`), and
 `cache` is a percentage. Every row keeps the values from its last response. The header carries the
 session aggregate of the two timing stats: `ttft μ` is the mean of those windows, while `prefill μ` is
-all the tokens read over all the time spent reading them, because averaging per-response rates weighs a
-500 token prompt the same as a 50k one. Latency samples come from any response that produced a first
-token, including one that was cut short, while the decode `μ` and the sparkline only take responses that
-produced output. The header keeps its means compact (`prefill μ 3.1k`) without the unit suffix because
-the header is the tightest line on the screen.
+all the tokens read over all the time spent reading them. TTFT samples come from responses with a measured
+first-token window.
+
+Row gauges and `last`/`done` rates use decode TPS: output tokens over time since the first token. Completed
+rows use native `duration - ttft` when available. Header `tps`, `μ`, and the sparkline use omp's
+full-request TPS: output tokens over total request duration, averaged per request. Full-request history
+includes every request with a positive duration, including zero-output responses. Live token counts are
+estimates (`chars / 4`) until provider usage arrives. The header keeps its means compact (`prefill μ 3.1k`)
+without the unit suffix because the header is the tightest line on the screen.
 
 A tight terminal shows fewer of them: a row gives up `cache`, then `prefill`, then `ttft`, and only then
 does it narrow its name and model columns. Below 108 columns the rows carry no timing text at all and
@@ -132,13 +137,13 @@ terminal edge, never a stat.
  Throughput ▇▃█▁▅▃▇▂▆▄▇▄ 77 tps · μ 79 · ttft μ 1.8s · prefill μ 3.1k · 4 active · 3 streaming · 2.9k tok · 149 tps total
             ↑            ↑        ↑      ↑                              ↑          ↑             ↑          ↑
             └─ sparkline of the last 12 completed responses             │          │             │          │
-                         └─ TPS of the most recent completed response   │          │             │          │
-                                  └─ mean TPS over completed responses  │          │             │          │
-                                         └─ mean time to first rendered token, then session prefill speed     │
+                         └─ latest full-request TPS                     │          │             │          │
+                                 └─ mean full-request TPS (omp)          │          │             │          │
+                                        └─ mean time to first token, then session prefill speed     │
                                                                         └─ sessions with a live request      │
                                                                                    └─ sessions currently producing tokens
                                                                                                  └─ tokens across all sessions
-                                                                                                            └─ sum of the live rates, stalled rows excluded
+                                                                                                            └─ sum of live decode rates, stalled rows excluded
 ```
 
 The history group appears once the main agent has completed at least one response, the timing group
@@ -193,7 +198,7 @@ keep a link and just `git pull` in the clone.
 - **In-memory registry.** All sessions (main + workers) register in a single `Map` stored on
   `globalThis[Symbol.for("omp.throughput.registry.v1")]`. Because task subagents run in-process
   with the main, they share this registry. Nothing is written to disk.
-- **Main stats are incremental.** Each completed main response records its TPS into a 12-sample ring (the
+- **Main stats are incremental.** Each completed main response records its full-request TPS into a 12-sample ring (the
   sparkline) and a running sum plus count (the mean μ). Stats update once per completed message, never
   per render frame, so the 200 ms UI tick is O(1).
 - **Agent badges** are read from the `task` tool's own input: a `tool_call` listener reads

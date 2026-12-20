@@ -16,8 +16,6 @@ interface SessionThroughput {
 	toolName?: string;
 	messageStartedAt: number;
 	firstTokenAt: number;
-	/** Wall clock of the first delta that renders as output (text or a tool call); 0 until then. */
-	firstTextAt: number;
 	/** Wall clock of the most recent streamed delta; its gap to now is the stall duration. */
 	lastTokenAt: number;
 	/** Rate in force when the stream fell silent; shown beside the stall clock. */
@@ -35,7 +33,7 @@ interface SessionThroughput {
 	/** Sticky once any response carries cache fields: tells a bust from a backend without caching. */
 	cacheReported: boolean;
 	/** The same measurements for the turn in flight; these are what feed the session means. */
-	turnTtftMs: number;
+	turnTtftMs?: number;
 	turnPrefillTokens: number;
 	turnPrefillMs: number;
 	messageChars: number;
@@ -141,6 +139,10 @@ function estimateTokens(chars: number): number {
 	return Math.ceil(chars / 4);
 }
 
+function tokensPerSecond(tokens: number, durationMs: number): number {
+	return durationMs > 0 ? (tokens * 1000) / durationMs : 0;
+}
+
 function speedColor(theme: Theme, tps: number, text: string): string {
 	if (tps >= FAST_TPS) return theme.fg("success", text);
 	if (tps >= MEDIUM_TPS) return theme.fg("warning", text);
@@ -179,8 +181,11 @@ function formatTokens(tokens: number): string {
 
 function formatDuration(ms: number): string {
 	if (ms < 1_000) return `${Math.round(ms)}ms`;
-	if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
-	return `${Math.floor(ms / 60_000)}m${String(Math.min(59, Math.round((ms % 60_000) / 1_000))).padStart(2, "0")}s`;
+	const totalSeconds = Math.round(ms / 1_000);
+	if (totalSeconds < 60) return `${(ms / 1_000).toFixed(1)}s`;
+	const minutes = Math.floor(totalSeconds / 60);
+	const seconds = totalSeconds % 60;
+	return `${minutes}m${String(seconds).padStart(2, "0")}s`;
 }
 
 function formatCompactRate(rate: number): string {
@@ -198,6 +203,13 @@ function truncate(value: string, width: number): string {
 
 function pad(value: string, width: number): string {
 	return truncate(value, width).padEnd(width);
+}
+
+// Keep the effort suffix intact and truncate only the model name.
+function formatModel(model: string, thinkingLevel: string, width: number): string {
+	const suffix = `:${thinkingLevel}`;
+	const nameWidth = Math.max(0, width - suffix.length);
+	return `${truncate(model, nameWidth)}${suffix}`.padEnd(width);
 }
 
 /** A value in a field: padding goes after it, so its label stays attached and only trailing space moves. */
@@ -365,34 +377,37 @@ function modelLabel(ctx: ExtensionContext): string {
 	return model ? `${model.provider}/${model.id}` : "unknown-model";
 }
 
-function outputTokens(message: unknown): number | undefined {
+function outputTokens(message: unknown, includeZero = false): number | undefined {
 	if (message === null || typeof message !== "object" || !("usage" in message)) return undefined;
 	const usage = message.usage;
 	if (usage === null || typeof usage !== "object" || !("output" in usage)) return undefined;
-	return typeof usage.output === "number" && usage.output > 0 ? usage.output : undefined;
+	const value = usage.output;
+	return typeof value === "number" && Number.isFinite(value) && (includeZero ? value >= 0 : value > 0)
+		? value
+		: undefined;
 }
 
 interface PromptCache {
-	readonly prompt: number;
+	readonly input: number;
 	readonly cached: number;
 	readonly wrote: number;
 }
 
-// `input` excludes the tokens that came from the prefix cache on the providers that report them, so the
-// prompt is the sum of all three fields and `cached` is the share that did not have to be read again.
+// `input` excludes cached tokens. Omp's cache rate divides cacheRead by input + cacheRead.
 function promptCache(message: unknown): PromptCache {
 	const size = (usage: object, name: string): number => {
 		const value = (usage as Record<string, unknown>)[name];
 		return typeof value === "number" && value > 0 ? value : 0;
 	};
 	if (message === null || typeof message !== "object" || !("usage" in message)) {
-		return { prompt: 0, cached: 0, wrote: 0 };
+		return { input: 0, cached: 0, wrote: 0 };
 	}
 	const usage = message.usage;
-	if (usage === null || typeof usage !== "object") return { prompt: 0, cached: 0, wrote: 0 };
+	if (usage === null || typeof usage !== "object") return { input: 0, cached: 0, wrote: 0 };
 	const cached = size(usage, "cacheRead");
 	const wrote = size(usage, "cacheWrite");
-	return { prompt: size(usage, "input") + cached + wrote, cached, wrote };
+	const input = size(usage, "input");
+	return { input, cached, wrote };
 }
 
 function requestStartedAt(message: unknown): number {
@@ -401,39 +416,48 @@ function requestStartedAt(message: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-// Two windows share the request start (`message.timestamp`) as their origin. `prefill` runs until the
-// model produces anything at all and is how fast the prompt the cache could not serve was computed.
-// `ttft` runs until it produces something the user can read, so a thinking model's reasoning counts
-// against `ttft` but not prefill. A response that renders no text falls back to its first
-// token once it completes. All of it stays on the session until a later turn replaces it.
-function updateTiming(session: SessionThroughput, message: unknown, final: boolean): void {
+function messageMetric(
+	message: unknown,
+	key: "duration" | "ttft" | "completedAt",
+): number | undefined {
+	if (message === null || typeof message !== "object" || !(key in message)) return undefined;
+	const value = (message as Record<string, unknown>)[key];
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+// Omp records TTFT from request start to the first token, including thinking.
+function updateTiming(session: SessionThroughput, message: unknown): void {
 	if (session.requestStartedAt === 0) session.requestStartedAt = requestStartedAt(message);
 	const cache = promptCache(message);
-	if (cache.prompt > 0) {
-		// A prefix-cache hit is key/value state the model loads instead of computes, so counting it as
-		// prefill work multiplied the rate by the cache share: ~90x on a warm session.
-		session.prefillTokens = cache.prompt - cache.cached;
-		session.cacheHitPct = (cache.cached / cache.prompt) * 100;
+	const prompt = cache.input + cache.cached + cache.wrote;
+	if (prompt > 0) {
+		session.prefillTokens = cache.input + cache.wrote;
+		const cacheBase = cache.input + cache.cached;
+		session.cacheHitPct = cacheBase > 0 ? (cache.cached / cacheBase) * 100 : 0;
 		if (cache.cached > 0 || cache.wrote > 0) session.cacheReported = true;
 	}
-	if (session.requestStartedAt === 0) return;
-
-	if (session.firstTokenAt > 0 && session.prefillTokens > 0) {
-		const prefillMs = session.firstTokenAt - session.requestStartedAt;
-		const rate = prefillMs >= MIN_PREFILL_MS ? (session.prefillTokens * 1_000) / prefillMs : 0;
+	const reportedTtft = messageMetric(message, "ttft");
+	const fallbackTtft =
+		session.requestStartedAt > 0 && session.firstTokenAt > 0
+			? session.firstTokenAt - session.requestStartedAt
+			: undefined;
+	const ttft = reportedTtft ?? fallbackTtft;
+	if (
+		ttft !== undefined &&
+		ttft >= 0 &&
+		(reportedTtft !== undefined || (ttft > 0 && ttft <= MAX_TTFT_MS))
+	) {
+		session.turnTtftMs = ttft;
+		session.ttftMs = ttft;
+	}
+	if (session.prefillTokens > 0 && ttft !== undefined && ttft > 0) {
+		const rate = ttft >= MIN_PREFILL_MS ? tokensPerSecond(session.prefillTokens, ttft) : 0;
 		if (rate > 0 && rate <= MAX_PREFILL_TPS) {
 			session.turnPrefillTokens = session.prefillTokens;
-			session.turnPrefillMs = prefillMs;
+			session.turnPrefillMs = ttft;
 			session.prefillTps = rate;
 		}
 	}
-
-	const answerAt = session.firstTextAt !== 0 ? session.firstTextAt : final ? session.firstTokenAt : 0;
-	if (answerAt === 0) return;
-	const ttft = answerAt - session.requestStartedAt;
-	if (ttft <= 0 || ttft > MAX_TTFT_MS) return;
-	session.turnTtftMs = ttft;
-	session.ttftMs = ttft;
 }
 
 // The window between a request going out and the first streamed delta: `wait` while the provider has
@@ -567,10 +591,10 @@ function stallSegment(
 	return `${clock} ${separator} ${speedColor(theme, steadyTps, `${formatRate(steadyTps)} tps`)}`;
 }
 
+// Live rows use decode time so prefill does not create a cumulative ramp.
 function currentRate(session: SessionThroughput, timestamp: number): number {
 	if (session.phase !== "streaming" || session.firstTokenAt === 0) return session.tps;
-	const elapsedSeconds = (timestamp - session.firstTokenAt) / 1_000;
-	return elapsedSeconds >= 0.1 ? session.messageTokens / elapsedSeconds : 0;
+	return tokensPerSecond(session.messageTokens, timestamp - session.firstTokenAt);
 }
 
 /** The rate a row may claim: a stalled stream reports no rate at all, only its silence. */
@@ -643,21 +667,20 @@ export default function throughput(pi: ExtensionAPI): void {
 		idleFrames = 0;
 	}
 
-	// The decode history only takes responses that produced output: a request that failed outright never
-	// streamed anything, and counting it would drag the TPS mean toward zero.
-	function recordDecodeSample(tps: number): void {
-		mainSpark.push(tps);
+	// Header history matches omp's full-request TPS, including zero-output requests.
+	function recordRequestSample(requestTps: number): void {
+		mainSpark.push(requestTps);
 		if (mainSpark.length > SPARK_LENGTH) mainSpark.shift();
 		mainCount++;
-		mainSum += tps;
-		mainStats.last = tps;
+		mainSum += requestTps;
+		mainStats.last = requestTps;
 		mainStats.mean = mainCount > 0 ? mainSum / mainCount : 0;
 	}
 
 	// Latency belongs to the request rather than its outcome, so a response that produced a first token
 	// and was then cut short still feeds the session aggregates.
-	function recordTimingSample(ttftMs: number, prefillTokens: number, prefillMs: number): void {
-		if (ttftMs > 0) {
+	function recordTimingSample(ttftMs: number | undefined, prefillTokens: number, prefillMs: number): void {
+		if (ttftMs !== undefined && ttftMs >= 0) {
 			ttftCount++;
 			ttftSum += ttftMs;
 			mainTiming.ttft = ttftSum / ttftCount;
@@ -705,7 +728,6 @@ export default function throughput(pi: ExtensionAPI): void {
 			phase: "waiting",
 			messageStartedAt: 0,
 			firstTokenAt: 0,
-			firstTextAt: 0,
 			lastTokenAt: 0,
 			steadyTps: 0,
 			turnStartedAt: 0,
@@ -715,7 +737,7 @@ export default function throughput(pi: ExtensionAPI): void {
 			prefillTps: 0,
 			cacheHitPct: 0,
 			cacheReported: false,
-			turnTtftMs: 0,
+			turnTtftMs: undefined,
 			turnPrefillTokens: 0,
 			turnPrefillMs: 0,
 			messageChars: 0,
@@ -774,7 +796,7 @@ export default function throughput(pi: ExtensionAPI): void {
 	): string {
 		const label = pad("main", labelWidth);
 		const badge = " ".repeat(AGENT_BADGE_WIDTH);
-		const model = theme.fg("dim", pad(`${main.model}:${main.thinkingLevel}`, modelWidth));
+		const model = theme.fg("dim", formatModel(main.model, main.thinkingLevel, modelWidth));
 		const dimSeparator = theme.fg("dim", "·");
 		const pending = pendingInfo(main, timestamp);
 		const stalled = pending === undefined ? stallInfo(main, timestamp) : undefined;
@@ -784,7 +806,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		const stats = rowStats(theme, main, timestamp, showTiming, timingLevel);
 
 		if (main.phase === "streaming" || clock !== undefined) {
-			const tps = clock === undefined ? currentRate(main, timestamp) : 0;
+			const tps = clock === undefined ? displayRate(main, timestamp) : 0;
 			const icon = theme.fg(stalled === undefined ? "accent" : "warning", SPINNER[uiTick % SPINNER.length]);
 			const gauge = renderGauge(theme, tps, scale, WORKER_GAUGE_WIDTH);
 			const rate =
@@ -798,10 +820,10 @@ export default function throughput(pi: ExtensionAPI): void {
 
 		if (main.phase === "tool") {
 			const tool = theme.fg("warning", truncate(main.toolName ?? "tool", TOOL_MAX));
-			return `${theme.fg("warning", "◇")} ${theme.fg("accent", label)}  ${badge}  ${model}  ${stats}${ACTIVITY_MARK}${tool} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(mainStats.last)} tps`)}`;
+			return `${theme.fg("warning", "◇")} ${theme.fg("accent", label)}  ${badge}  ${model}  ${stats}${ACTIVITY_MARK}${tool} ${dimSeparator} ${theme.fg("dim", `last ${formatRate(main.tps)} tps`)}`;
 		}
 
-		return `${theme.fg("dim", "·")} ${theme.fg("dim", label)}  ${badge}  ${model}  ${stats}${ACTIVITY_MARK}${theme.fg("dim", `idle ${dimSeparator} last ${formatRate(mainStats.last)} tps`)}`;
+		return `${theme.fg("dim", "·")} ${theme.fg("dim", label)}  ${badge}  ${model}  ${stats}${ACTIVITY_MARK}${theme.fg("dim", `idle ${dimSeparator} last ${formatRate(main.tps)} tps`)}`;
 	}
 
 	function workerRow(
@@ -815,7 +837,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		timingLevel: number,
 	): string {
 		const label = pad(worker.label, labelWidth);
-		const model = pad(`${worker.model}:${worker.thinkingLevel}`, modelWidth);
+		const model = formatModel(worker.model, worker.thinkingLevel, modelWidth);
 		const badge = renderAgentBadge(theme, nameToAgent.get(worker.label));
 		const dimSeparator = theme.fg("dim", "·");
 		const pending = pendingInfo(worker, timestamp);
@@ -824,7 +846,7 @@ export default function throughput(pi: ExtensionAPI): void {
 		const stats = rowStats(theme, worker, timestamp, showTiming, timingLevel);
 
 		if (worker.phase === "streaming" || (clock !== undefined && worker.phase === "waiting")) {
-			const tps = clock === undefined ? currentRate(worker, timestamp) : 0;
+			const tps = clock === undefined ? displayRate(worker, timestamp) : 0;
 			const icon = theme.fg(stalled === undefined ? "accent" : "warning", SPINNER[uiTick % SPINNER.length]);
 			const gauge = renderGauge(theme, tps, scale, WORKER_GAUGE_WIDTH);
 			const rate =
@@ -902,10 +924,11 @@ export default function throughput(pi: ExtensionAPI): void {
 		// The main row always prints `main`, so its session name must not widen the column.
 		const labelNeed = Math.max("main".length, ...shownWorkers.map((worker) => worker.label.length));
 		const modelNeed = Math.max(...rows.map((row) => `${row.model}:${row.thinkingLevel}`.length));
+		const modelMin = Math.max(MODEL_MIN, ...rows.map((row) => row.thinkingLevel.length + 2));
 		// Never narrower than the width the session is holding: a worker appearing and disappearing must
 		// not slide the timing stats behind them sideways.
 		const labelIdeal = Math.max(latchedLabelWidth, columnWidth(labelNeed, LABEL_MIN, LABEL_MAX));
-		const modelIdeal = Math.max(latchedModelWidth, columnWidth(modelNeed, MODEL_MIN, MODEL_MAX));
+		const modelIdeal = Math.max(latchedModelWidth, modelMin, columnWidth(modelNeed, MODEL_MIN, MODEL_MAX));
 		// The stat fields widen to whatever the values on screen need, and keep it: a longer number
 		// appearing mid-session shifts the activity text behind the stats, never a stat already legible.
 		statWidths = widenStats(statWidths, measureStats(rows, latchedTimingLevel, timestamp));
@@ -931,8 +954,8 @@ export default function throughput(pi: ExtensionAPI): void {
 				timingLevel--;
 			} else if (labelWidth > labelIdeal) {
 				labelWidth = columnWidth(labelNeed, LABEL_MIN, labelWidth - 2);
-			} else if (modelWidth > MODEL_MIN) {
-				modelWidth = Math.max(MODEL_MIN, modelWidth - 2);
+			} else if (modelWidth > modelMin) {
+				modelWidth = Math.max(modelMin, modelWidth - 2);
 			} else if (labelWidth > LABEL_MIN) {
 				labelWidth = Math.max(LABEL_MIN, labelWidth - 2);
 			} else {
@@ -1055,7 +1078,6 @@ export default function throughput(pi: ExtensionAPI): void {
 		const current = ensureState(ctx);
 		current.turnStartedAt = event.timestamp || Date.now();
 		current.firstTokenAt = 0;
-		current.firstTextAt = 0;
 		current.updatedAt = current.turnStartedAt;
 	});
 
@@ -1067,12 +1089,12 @@ export default function throughput(pi: ExtensionAPI): void {
 		current.toolName = undefined;
 		current.messageStartedAt = timestamp;
 		current.firstTokenAt = 0;
-		current.firstTextAt = 0;
 		current.lastTokenAt = 0;
 		current.steadyTps = 0;
 		current.requestStartedAt = requestStartedAt(event.message);
 		current.prefillTokens = 0;
 		current.turnPrefillTokens = 0;
+		current.turnTtftMs = undefined;
 		current.turnPrefillMs = 0;
 		current.messageChars = 0;
 		current.messageTokens = 0;
@@ -1086,17 +1108,13 @@ export default function throughput(pi: ExtensionAPI): void {
 		const delta = event.assistantMessageEvent;
 		const isToken =
 			delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta";
-		// Thinking deltas keep the stream alive but there is nothing to read yet, so only text and tool
-		// call deltas stamp the answer timestamp that `ttft` is measured against.
-		const renders = delta.type === "text_delta" || delta.type === "toolcall_delta";
 		const current = ensureState(ctx);
 		const timestamp = Date.now();
 		if (isToken) {
 			if (current.firstTokenAt === 0) current.firstTokenAt = timestamp;
-			if (renders && current.firstTextAt === 0) current.firstTextAt = timestamp;
 			current.lastTokenAt = timestamp;
 			current.updatedAt = timestamp;
-			updateTiming(current, event.message, false);
+			updateTiming(current, event.message);
 		}
 		// Tool-call arguments are output tokens too: skipping them made a tool call stream estimate nothing
 		// until the provider reported usage on the finished message.
@@ -1110,8 +1128,10 @@ export default function throughput(pi: ExtensionAPI): void {
 		if (!delta.delta) return;
 		current.messageChars += delta.delta.length;
 		current.messageTokens = outputTokens(event.message) ?? estimateTokens(current.messageChars);
-		const elapsedSeconds = (timestamp - current.firstTokenAt) / 1_000;
-		current.tps = elapsedSeconds >= 0.1 ? current.messageTokens / elapsedSeconds : 0;
+		current.tps = tokensPerSecond(
+			current.messageTokens,
+			current.firstTokenAt > 0 ? timestamp - current.firstTokenAt : 0,
+		);
 		if (current.tps > 0) current.steadyTps = current.tps;
 	});
 
@@ -1119,20 +1139,29 @@ export default function throughput(pi: ExtensionAPI): void {
 		if (event.message.role !== "assistant") return;
 		const current = ensureState(ctx);
 		if (!current.messageOpen) return;
-		const timestamp = Date.now();
-		const tokens = outputTokens(event.message) ?? estimateTokens(current.messageChars);
-		const reference = current.firstTokenAt || current.messageStartedAt;
-		const elapsedSeconds = (timestamp - reference) / 1_000;
+		const timestamp = messageMetric(event.message, "completedAt") || Date.now();
+		const tokens = outputTokens(event.message, true) ?? estimateTokens(current.messageChars);
+		const duration = messageMetric(event.message, "duration");
+		const reportedTtft = messageMetric(event.message, "ttft");
+		const startedAt = current.requestStartedAt || current.messageStartedAt;
+		const elapsedMs = duration ?? (startedAt > 0 ? timestamp - startedAt : 0);
+		// Native duration and TTFT share a clock, so their difference is the decode window.
+		const decodeMs =
+			duration !== undefined && reportedTtft !== undefined
+				? Math.max(0, duration - reportedTtft)
+				: current.firstTokenAt > 0
+					? Math.max(0, timestamp - current.firstTokenAt)
+					: elapsedMs;
 		current.messageTokens = tokens;
-		current.tps = elapsedSeconds >= 0.1 && tokens > 0 ? tokens / elapsedSeconds : 0;
+		current.tps = tokensPerSecond(tokens, decodeMs);
 		current.totalTokens += tokens;
 		current.messageOpen = false;
 		current.phase = "waiting";
 		current.updatedAt = timestamp;
-		updateTiming(current, event.message, true);
+		updateTiming(current, event.message);
 
 		if (current.role === "main") {
-			if (current.tps > 0) recordDecodeSample(current.tps);
+			if (elapsedMs > 0) recordRequestSample(tokensPerSecond(tokens, elapsedMs));
 			recordTimingSample(current.turnTtftMs, current.turnPrefillTokens, current.turnPrefillMs);
 		}
 		clearPending(current);

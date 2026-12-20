@@ -33,7 +33,7 @@ PX = 2          # supersample factor for crisp output
 PAD = 14        # px padding around the panel
 FH = 17         # cell height (line advance) at FS below
 FS = 15         # font size
-TERMINAL_COLS = 160   # wide enough that no group is trimmed and no label is truncated
+TERMINAL_COLS = 160   # wide enough for all header groups and labels; long model names may ellipsize
 
 FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -121,10 +121,13 @@ def fmt_tokens(tokens):
 
 def fmt_duration(ms):
     if ms < 1_000:
-        return f"{round(ms)}ms"
-    if ms < 60_000:
+        return f"{int(ms + 0.5)}ms"
+    total_seconds = int(ms / 1_000 + 0.5)
+    if total_seconds < 60:
         return f"{ms / 1_000:.1f}s"
-    return f"{ms // 60_000}m{min(59, round(ms % 60_000 / 1_000)):02d}s"
+    minutes = total_seconds // 60
+    seconds = total_seconds % 60
+    return f"{minutes}m{seconds:02d}s"
 
 
 def fmt_compact(rate):
@@ -138,11 +141,23 @@ def fmt_compact(rate):
 
 
 def truncate(value, width):
-    return value if len(value) <= width else value[: width - 1] + "…"
+    if len(value) <= width:
+        return value
+    if width <= 1:
+        return value[:width]
+    return value[: width - 1] + "…"
 
 
 def pad(value, width):
     return truncate(value, width).ljust(width)
+
+def format_model(model, width):
+    name, separator, effort = model.rpartition(":")
+    if not separator:
+        return pad(model, width)
+    suffix = f":{effort}"
+    name_width = max(0, width - len(suffix))
+    return (truncate(name, name_width) + suffix).ljust(width)
 
 
 def field(value, key):
@@ -206,7 +221,9 @@ def fit_columns(label_need, model_need, build):
     global FIELDS, NEED
     ideal = min(LABEL_MAX, max(LABEL_MIN, label_need))
     WIDTH["label"] = ideal
-    WIDTH["model"] = min(MODEL_MAX, max(MODEL_MIN, model_need))
+    effort = MODEL.rsplit(":", 1)[-1] if ":" in MODEL else ""
+    model_min = max(MODEL_MIN, len(effort) + 2)
+    WIDTH["model"] = max(model_min, min(MODEL_MAX, max(MODEL_MIN, model_need)))
     WIDTH["timing"] = 3
     NEED = dict.fromkeys(FIELD_MAX, 0)
     build()               # measure pass: values print at their natural width and record what they need
@@ -220,8 +237,8 @@ def fit_columns(label_need, model_need, build):
             WIDTH["timing"] -= 1
         elif WIDTH["label"] > ideal:
             WIDTH["label"] = max(LABEL_MIN, min(WIDTH["label"] - 2, label_need))
-        elif WIDTH["model"] > MODEL_MIN:
-            WIDTH["model"] = max(MODEL_MIN, WIDTH["model"] - 2)
+        elif WIDTH["model"] > model_min:
+            WIDTH["model"] = max(model_min, WIDTH["model"] - 2)
         elif WIDTH["label"] > LABEL_MIN:
             WIDTH["label"] = max(LABEL_MIN, WIDTH["label"] - 2)
         else:
@@ -352,7 +369,7 @@ def wrow(icon, icon_col, name, name_col, badg, badg_col, model, gauge_segs, tail
     """
     left = [(icon, icon_col), (" ", DIM), (pad(name, WIDTH["label"]), name_col), ("  ", DIM)]
     left += [(pad(badg, BADGEW), badg_col)] if badg else [(" " * BADGEW, DIM)]
-    left += [("  ", DIM), (pad(model, WIDTH["model"]), DIM), ("  ", DIM)]
+    left += [("  ", DIM), (format_model(model, WIDTH["model"]), DIM), ("  ", DIM)]
     stats = timing_segs(*(timing or (None, None, None)))
     tokens = [(f"{field(fmt_tokens(tok), 'tokens')} tok", DIM)]
     stats += sep() + tokens if stats else tokens
@@ -389,7 +406,7 @@ def resting(icon, icon_col, label, name, badge_name, model, rate, tok, badge_col
     return wrow(icon, icon_col, name, DIM, badge_name, badge_col, model, None, tail, tok, timing)
 
 
-MODEL = "zai/glm-5.2:max"
+MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview:max"
 
 _ASC, _DESC = font.getmetrics()
 _EM_H = _ASC + _DESC
